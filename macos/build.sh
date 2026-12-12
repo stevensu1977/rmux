@@ -48,12 +48,13 @@ if [[ ${1:-} == --prepare-only ]]; then
 fi
 
 app="$build_dir/RMux.app"
+rm -rf -- "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cargo build --manifest-path "$repo_dir/Cargo.toml" --target-dir "$repo_dir/target" --release --locked
 xcrun swiftc -O -parse-as-library -target "$arch-apple-macos14.0" \
     -I "$kit/Headers" "$macos_dir"/Sources/*.swift "$kit/libghostty.a" \
     -framework Carbon -framework CoreVideo -framework GameController -framework IOSurface \
-    -framework Metal -framework QuartzCore -lc++ -o "$app/Contents/MacOS/RMux"
+    -framework Metal -framework QuartzCore -lc++ -o "$app/Contents/MacOS/RMuxApp"
 
 cp "$repo_dir/target/release/rmux" "$app/Contents/MacOS/rmux"
 cp "$macos_dir/Info.plist" "$app/Contents/Info.plist"
