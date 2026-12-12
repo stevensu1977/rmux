@@ -13,6 +13,10 @@ struct Cli {
     #[arg(long, value_name = "HOST")]
     host: String,
 
+    /// Run tree and preview without SSH authentication prompts.
+    #[arg(long)]
+    batch: bool,
+
     /// Name of the remote tmux socket.
     #[arg(long, value_name = "NAME", conflicts_with = "socket_path")]
     socket_name: Option<String>,
@@ -64,7 +68,7 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> Result<ExitCode> {
-    let connection = SshConnection::new(cli.host)?;
+    let connection = SshConnection::new(cli.host)?.with_batch_mode(cli.batch);
     let socket = cli
         .socket_name
         .map(TmuxSocket::Name)

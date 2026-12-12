@@ -1,6 +1,21 @@
 # RMux
 
-RMux 的目标是把远程连接、终端分屏、tmux 会话和编程 Agent 放进一个原生 macOS 工作区。当前可运行的部分是 Rust 核心和 CLI，可在 Linux 或 macOS 上通过 SSH 查看并接回已有的 tmux 会话。
+RMux 的目标是把远程连接、终端分屏、tmux 会话和编程 Agent 放进一个原生 macOS 工作区。macOS 应用用 SwiftUI/AppKit 和 libghostty 提供终端标签页，Linux 和 macOS 都可以通过 Rust CLI 查看并接回已有的 tmux 会话。
+
+## macOS 应用
+
+需要 macOS 14 或更新版本、Xcode、Rust 与 Zig 0.15.2。首次构建会下载并编译 Ghostty v1.3.1。
+
+```sh
+bash macos/build.sh
+open macos/.build/RMux.app
+```
+
+输入 OpenSSH 主机别名或 `user@host`，点击 **Find Sessions** 查看 tmux 会话。展开会话和窗口后，点击 pane 查看最近输出；点击会话旁的 attach 图标可以在新终端标签页接回。**SSH** 和 **SFTP** 也会在标签页打开。
+
+会话发现和预览使用无交互 SSH。如果看到首次连接的主机校验或身份验证失败，先通过 **SSH** 标签页建立连接并根据 OpenSSH 的提示操作，然后重试 **Find Sessions**。查询需要可无交互使用的密钥或 SSH agent。
+
+GitHub Actions 的 **macOS app** 工作流会上传 `RMux.zip` 开发构建。
 
 ## 快速开始
 
@@ -28,4 +43,4 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ```
 
-后续开发方向是 Swift/AppKit 与 `libghostty` 的原生界面、AWS Session Manager 连接，以及 RMux 启动的 Agent 的结构化事件和通知。
+后续开发方向包括 AWS Session Manager、交互式终端分屏，以及 RMux 启动的 Agent 的结构化事件和通知。

@@ -5,13 +5,19 @@ use anyhow::{Context, Result, ensure};
 #[derive(Debug)]
 pub struct SshConnection {
     host: String,
+    batch: bool,
 }
 
 impl SshConnection {
     pub fn new(host: impl Into<String>) -> Result<Self> {
         let host = host.into();
         ensure!(!host.trim().is_empty(), "SSH host must not be empty");
-        Ok(Self { host })
+        Ok(Self { host, batch: false })
+    }
+
+    pub fn with_batch_mode(mut self, batch: bool) -> Self {
+        self.batch = batch;
+        self
     }
 
     pub fn shell(&self) -> Result<ExitStatus> {
@@ -29,18 +35,23 @@ impl SshConnection {
     }
 
     pub(crate) fn output(&self, args: &[&str]) -> Result<Output> {
-        self.remote_command("-T", args)
+        let options: &[&str] = if self.batch {
+            &["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
+        } else {
+            &["-T"]
+        };
+        self.remote_command(options, args)
             .output()
             .with_context(|| format!("could not start ssh for {}", self.host))
     }
 
     pub(crate) fn interactive(&self, args: &[&str]) -> Result<ExitStatus> {
-        self.remote_command("-t", args)
+        self.remote_command(&["-t"], args)
             .status()
             .with_context(|| format!("could not start ssh for {}", self.host))
     }
 
-    fn remote_command(&self, tty: &str, args: &[&str]) -> Command {
+    fn remote_command(&self, options: &[&str], args: &[&str]) -> Command {
         let script = args
             .iter()
             .map(|arg| shell_quote(arg))
@@ -50,7 +61,8 @@ impl SshConnection {
         // The remote login shell interprets the SSH command as one string.
         let mut command = Command::new("ssh");
         command
-            .args([tty, "-o", "RemoteCommand=none", "-o", "SessionType=default"])
+            .args(options)
+            .args(["-o", "RemoteCommand=none", "-o", "SessionType=default"])
             .args(["--", &self.host, &script]);
         command
     }
