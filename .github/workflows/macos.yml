@@ -29,9 +29,15 @@ jobs:
           path: macos/.build/ghostty-v1.3.1-*
           key: ${{ steps.ghostty-cache.outputs.cache-primary-key }}
       - run: bash macos/build.sh
-      - run: macos/.build/RMux.app/Contents/MacOS/rmux --version
-      - run: macos/.build/RMux.app/Contents/MacOS/RMuxApp --renderer-check
       - run: ditto -c -k --keepParent macos/.build/RMux.app macos/.build/RMux.zip
+      - name: Verify the extracted download
+        run: |
+          package=$(mktemp -d "$RUNNER_TEMP/rmux-package.XXXXXX")
+          ditto -x -k macos/.build/RMux.zip "$package"
+          app="$package/RMux.app"
+          codesign --verify --deep --strict "$app"
+          "$app/Contents/MacOS/rmux" --version
+          "$app/Contents/MacOS/RMuxApp" --renderer-check
       - uses: actions/upload-artifact@v4
         with:
           name: RMux-macOS-${{ runner.arch }}
