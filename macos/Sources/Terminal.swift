@@ -344,22 +344,27 @@ final class TerminalSurface: NSView, NSTextInputClient {
             terminal.close()
             window.orderOut(nil)
         }
-        guard let surface = terminal.surface else { return false }
+        guard let surface = terminal.surface else {
+            FileHandle.standardError.write(Data("Could not create a Ghostty surface.\n".utf8))
+            return false
+        }
         let viewport = ghostty_selection_s(
             top_left: ghostty_point_s(tag: GHOSTTY_POINT_VIEWPORT, coord: GHOSTTY_POINT_COORD_TOP_LEFT, x: 0, y: 0),
             bottom_right: ghostty_point_s(tag: GHOSTTY_POINT_VIEWPORT, coord: GHOSTTY_POINT_COORD_BOTTOM_RIGHT, x: 0, y: 0),
             rectangle: false
         )
         let deadline = Date().addingTimeInterval(8)
+        var output = ""
         while Date() < deadline {
             var text = ghostty_text_s()
             if ghostty_surface_read_text(surface, viewport, &text) {
-                let output = String(decoding: UnsafeRawBufferPointer(start: text.text, count: Int(text.text_len)), as: UTF8.self)
+                output = String(decoding: UnsafeRawBufferPointer(start: text.text, count: Int(text.text_len)), as: UTF8.self)
                 ghostty_surface_free_text(surface, &text)
                 if output.contains("rmux \(version)") { return true }
             }
             RunLoop.current.run(until: Date().addingTimeInterval(0.05))
         }
+        FileHandle.standardError.write(Data("Terminal output: \(output.suffix(2000))\n".utf8))
         return false
     }
 }

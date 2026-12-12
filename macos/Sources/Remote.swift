@@ -37,7 +37,8 @@ enum Remote {
     static func terminalCommand(host: String, arguments: [String]) -> String? {
         guard let executable else { return nil }
         let arguments = [executable.path, "--host", host] + arguments
-        return "exec " + arguments.map { "'" + $0.replacingOccurrences(of: "'", with: "'\\''") + "'" }
+        // libghostty's macOS launcher applies its own exec to this command.
+        return arguments.map { "'" + $0.replacingOccurrences(of: "'", with: "'\\''") + "'" }
             .joined(separator: " ")
     }
 
