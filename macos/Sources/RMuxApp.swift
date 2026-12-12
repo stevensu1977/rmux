@@ -5,7 +5,12 @@ import SwiftUI
 enum RMuxMain {
     static func main() {
         if CommandLine.arguments.dropFirst().first == "--renderer-check" {
-            exit(Remote.executable != nil && GhosttyRuntime.shared.app != nil ? 0 : 1)
+            guard let command = Remote.terminalCommand(host: "localhost", arguments: ["--version"]),
+                  TerminalSurface.checkRenderer(command: command) else {
+                FileHandle.standardError.write(Data("The embedded terminal did not display the bundled CLI output.\n".utf8))
+                exit(1)
+            }
+            return
         }
         RMuxApp.main()
     }

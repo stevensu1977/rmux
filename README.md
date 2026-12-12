@@ -15,7 +15,7 @@ open macos/.build/RMux.app
 
 会话发现和预览使用无交互 SSH。如果看到首次连接的主机校验或身份验证失败，先通过 **SSH** 标签页建立连接并根据 OpenSSH 的提示操作，然后重试 **Find Sessions**。查询需要可无交互使用的密钥或 SSH agent。
 
-GitHub Actions 的 **macOS app** 工作流会上传 `RMux.zip` 开发构建。
+GitHub Actions 的 **macOS app** 工作流会上传 `RMux.zip`。开发构建使用 ad hoc 签名，尚未经过 Apple 公证。
 
 ## 快速开始
 

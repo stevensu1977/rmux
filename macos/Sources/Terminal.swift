@@ -65,6 +65,9 @@ final class TerminalSurface: NSView, NSTextInputClient {
     private let command: String
     private var surface: ghostty_surface_t?
     private var visible = false
+    private var sizeInPixels = CGSize.zero
+    private var contentScale: CGFloat = 0
+    private var displayID: UInt32?
     private var marked = ""
     private var markedSelection = NSRange(location: NSNotFound, length: 0)
     private var interpretedText: String?
@@ -159,9 +162,17 @@ final class TerminalSurface: NSView, NSTextInputClient {
         guard let surface, let window, bounds.width >= 1, bounds.height >= 1 else { return }
         let size = convertToBacking(bounds).size
         let scale = window.backingScaleFactor
-        ghostty_surface_set_content_scale(surface, scale, scale)
-        ghostty_surface_set_size(surface, UInt32(size.width), UInt32(size.height))
-        if let display = window.screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber {
+        if scale != contentScale {
+            contentScale = scale
+            ghostty_surface_set_content_scale(surface, scale, scale)
+        }
+        if size != sizeInPixels {
+            sizeInPixels = size
+            ghostty_surface_set_size(surface, UInt32(size.width), UInt32(size.height))
+        }
+        if let display = window.screen?.deviceDescription[NSDeviceDescriptionKey(rawValue: "NSScreenNumber")] as? NSNumber,
+           display.uint32Value != displayID {
+            displayID = display.uint32Value
             ghostty_surface_set_display_id(surface, display.uint32Value)
         }
     }
@@ -226,6 +237,7 @@ final class TerminalSurface: NSView, NSTextInputClient {
         key.unshifted_codepoint = event.charactersIgnoringModifiers?.lowercased().unicodeScalars.first?.value ?? 0
         key.composing = hasMarkedText()
         if let text, let first = text.utf8.first, first >= 0x20 {
+            key.consumed_mods = ghostty_input_mods_e(key.mods.rawValue & (GHOSTTY_MODS_SHIFT.rawValue | GHOSTTY_MODS_ALT.rawValue))
             text.withCString { pointer in
                 key.text = pointer
                 _ = ghostty_surface_key(surface, key)
@@ -252,7 +264,7 @@ final class TerminalSurface: NSView, NSTextInputClient {
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         for area in trackingAreas { removeTrackingArea(area) }
-        addTrackingArea(NSTrackingArea(rect: .zero, options: [.inVisibleRect, .activeInKeyWindow, .mouseMoved], owner: self))
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.inVisibleRect, .activeInKeyWindow, .mouseMoved], owner: self, userInfo: nil))
     }
 
     override func mouseMoved(with event: NSEvent) { moveMouse(event) }
@@ -315,5 +327,39 @@ final class TerminalSurface: NSView, NSTextInputClient {
         ghostty_surface_ime_point(surface, &x, &y, &width, &height)
         actualRange?.pointee = range
         return window.convertToScreen(convert(NSRect(x: x, y: y, width: width, height: height), to: nil))
+    }
+
+    static func checkRenderer(command: String) -> Bool {
+        guard let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String else {
+            return false
+        }
+        _ = NSApplication.shared.setActivationPolicy(.accessory)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 640, height: 400),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        let terminal = TerminalSurface(command: command, onClose: {})
+        terminal.setVisible(true)
+        window.contentView = terminal
+        window.orderFront(nil)
+        defer {
+            terminal.close()
+            window.orderOut(nil)
+        }
+        guard let surface = terminal.surface else { return false }
+        let viewport = ghostty_selection_s(
+            top_left: ghostty_point_s(tag: GHOSTTY_POINT_VIEWPORT, coord: GHOSTTY_POINT_COORD_TOP_LEFT, x: 0, y: 0),
+            bottom_right: ghostty_point_s(tag: GHOSTTY_POINT_VIEWPORT, coord: GHOSTTY_POINT_COORD_BOTTOM_RIGHT, x: 0, y: 0),
+            rectangle: false
+        )
+        let deadline = Date().addingTimeInterval(8)
+        while Date() < deadline {
+            var text = ghostty_text_s()
+            if ghostty_surface_read_text(surface, viewport, &text) {
+                let output = String(decoding: UnsafeRawBufferPointer(start: text.text, count: Int(text.text_len)), as: UTF8.self)
+                ghostty_surface_free_text(surface, &text)
+                if output.contains("rmux \(version)") { return true }
+            }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+        }
+        return false
     }
 }
