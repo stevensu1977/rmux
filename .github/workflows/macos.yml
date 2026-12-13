@@ -1,0 +1,44 @@
+name: macOS app
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache/restore@v4
+        id: ghostty-cache
+        with:
+          path: macos/.build/ghostty-v1.3.1-*
+          key: ghostty-v1.3.1-macos-15-${{ runner.arch }}
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29
+        if: steps.ghostty-cache.outputs.cache-hit != 'true'
+        with:
+          version: 0.15.2
+      - run: bash macos/build.sh --prepare-only
+      - uses: actions/cache/save@v4
+        if: steps.ghostty-cache.outputs.cache-hit != 'true'
+        with:
+          path: macos/.build/ghostty-v1.3.1-*
+          key: ${{ steps.ghostty-cache.outputs.cache-primary-key }}
+      - run: bash macos/build.sh
+      - run: ditto -c -k --keepParent macos/.build/RMux.app macos/.build/RMux.zip
+      - name: Verify the extracted download
+        run: |
+          package=$(mktemp -d "$RUNNER_TEMP/rmux-package.XXXXXX")
+          ditto -x -k macos/.build/RMux.zip "$package"
+          app="$package/RMux.app"
+          codesign --verify --deep --strict "$app"
+          "$app/Contents/MacOS/rmux" --version
+          "$app/Contents/MacOS/RMuxApp" --renderer-check
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RMux-macOS-${{ runner.arch }}
+          path: macos/.build/RMux.zip
