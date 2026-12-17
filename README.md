@@ -20,6 +20,19 @@ open macos/.build/RMux.app
 
 如果新版 Xcode SDK 与 Zig 0.15.2 链接不兼容，可以通过 `GHOSTTY_SDKROOT=/path/to/MacOSX15.5.sdk bash macos/build.sh` 仅为 Ghostty 指定兼容 SDK；应用本身仍使用当前 Xcode 编译。
 
+### 本地 Developer ID 签名
+
+构建脚本默认使用 ad hoc 签名。已在本机钥匙串配置 Developer ID Application 证书及配套私钥时，可通过环境变量选择本地签名身份：
+
+```sh
+RMUX_SIGN_IDENTITY="LOCAL_SIGNING_IDENTITY" bash macos/build.sh
+ditto -c -k --keepParent macos/.build/RMux.app macos/.build/RMux.zip
+```
+
+将占位符替换为本机签名身份名称或指纹，仅通过本地环境变量传入。脚本会分别为内置 CLI 和应用签名，启用 Hardened Runtime、请求安全时间戳并验证签名。证书、私钥、签名身份、Team ID 及公证凭证均无需写入仓库。
+
+Developer ID 签名和 Apple 公证是两个步骤；此构建命令不会提交公证。GitHub Actions 未配置签名身份时仍生成 ad hoc 开发包。
+
 ### GUI 工作区
 
 1. 点击 **Add a Host** 或侧栏 **+**，填写显示名称并选择 **Connection**：

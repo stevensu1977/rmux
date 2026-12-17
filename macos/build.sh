@@ -117,7 +117,12 @@ cp "$repo_dir/THIRD-PARTY-NOTICES.md" "$app/Contents/Resources/THIRD-PARTY-NOTIC
 cp "$repo_dir/licenses/Apache-2.0.txt" "$app/Contents/Resources/Apache-2.0.txt"
 cp "$kit/LICENSE" "$app/Contents/Resources/Ghostty-LICENSE"
 ditto "$kit/resources" "$app/Contents/Resources/ghostty"
-codesign --force --sign - "$app/Contents/MacOS/rmux"
-codesign --force --sign - "$app"
+sign_identity=${RMUX_SIGN_IDENTITY:--}
+sign_options=(--force --sign "$sign_identity")
+if [[ "$sign_identity" != "-" ]]; then
+    sign_options+=(--options runtime --timestamp)
+fi
+codesign "${sign_options[@]}" "$app/Contents/MacOS/rmux"
+codesign "${sign_options[@]}" "$app"
 codesign --verify --deep --strict "$app"
 printf '%s\n' "$app"
