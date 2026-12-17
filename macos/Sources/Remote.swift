@@ -3,21 +3,30 @@ import Foundation
 struct Session: Decodable, Identifiable {
     let id: String
     let name: String
+    let attachedClients: Int
     let windows: [Window]
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, windows
+        case attachedClients = "attached_clients"
+    }
 }
 
 struct Window: Decodable, Identifiable {
+    let id: String
     let index: Int
     let name: String
+    let active: Bool
     let panes: [Pane]
-
-    var id: Int { index }
 }
 
 struct Pane: Decodable, Identifiable {
     let id: String
+    let index: Int
+    let active: Bool
     let command: String
     let cwd: String
+    let pid: Int
 
     var label: String { command.isEmpty ? id : "\(command) · \(id)" }
 }
@@ -25,31 +34,62 @@ struct Pane: Decodable, Identifiable {
 enum Remote {
     static let executable = Bundle.main.url(forAuxiliaryExecutable: "rmux")
 
-    static func tree(host: String) async throws -> [Session] {
-        try await JSONDecoder().decode([Session].self, from: query(host: host, ["tree", "--json"]))
+    static func tree(profile: HostProfile) async throws -> [Session] {
+        try await JSONDecoder().decode([Session].self, from: query(profile: profile, ["tree", "--json"]))
     }
 
-    static func preview(host: String, pane: String) async throws -> String {
-        let data = try await query(host: host, ["preview", pane])
+    static func preview(profile: HostProfile, pane: String) async throws -> String {
+        let data = try await query(profile: profile, ["preview", pane])
         return String(decoding: data, as: UTF8.self)
     }
 
     static func terminalCommand(host: String, arguments: [String]) -> String? {
+        terminalCommand(profile: HostProfile(name: host, destination: host), arguments: arguments)
+    }
+
+    static func terminalCommand(profile: HostProfile, arguments: [String]) -> String? {
         guard let executable else { return nil }
-        let arguments = [executable.path, "--host", host] + arguments
+        let arguments = [executable.path] + profile.arguments + arguments
         // libghostty's macOS launcher applies its own exec to this command.
         return arguments.map { "'" + $0.replacingOccurrences(of: "'", with: "'\\''") + "'" }
             .joined(separator: " ")
     }
 
-    private static func query(host: String, _ arguments: [String]) async throws -> Data {
+    static func query(profile: HostProfile, _ arguments: [String]) async throws -> Data {
         guard let executable else { throw QueryError("The bundled rmux executable is missing.") }
-        let process = QueryProcess(executable: executable, arguments: ["--host", host, "--batch"] + arguments)
+        let process = QueryProcess(executable: executable, arguments: profile.arguments + ["--batch"] + arguments)
         return try await withTaskCancellationHandler {
             try await process.run()
         } onCancel: {
             process.cancel()
         }
+    }
+
+    static func transfer(profile: HostProfile, arguments: [String],
+                         progress: @escaping @Sendable (TransferEvent) -> Void) async throws -> TransferEvent {
+        guard let executable else { throw QueryError("The bundled rmux executable is missing.") }
+        let process = QueryProcess(executable: executable, arguments: profile.arguments + ["--batch", "files"] + arguments)
+        let data = try await withTaskCancellationHandler {
+            try await process.run(progress: progress)
+        } onCancel: {
+            process.cancel()
+        }
+        guard let complete = try? JSONDecoder().decode(TransferEvent.self, from: data),
+              complete.event == "complete", complete.sha256 != nil else {
+            throw QueryError("The transfer ended without a verified completion result.")
+        }
+        return complete
+    }
+
+    static func forward(profile: HostProfile, rule: ForwardRule,
+                        event: @escaping @Sendable (ForwardEvent) -> Void) async throws {
+        guard let executable else { throw QueryError("The bundled rmux executable is missing.") }
+        let process = QueryProcess(executable: executable, arguments: profile.arguments + ["--batch"] + rule.arguments)
+        _ = try await withTaskCancellationHandler {
+            try await process.run(lines: { data in
+                if let update = try? JSONDecoder().decode(ForwardEvent.self, from: data) { event(update) }
+            })
+        } onCancel: { process.cancel() }
     }
 }
 
@@ -88,17 +128,45 @@ private final class QueryProcess: @unchecked Sendable {
         if process.isRunning { process.terminate() }
     }
 
-    func run() async throws -> Data {
+    func run(progress: (@Sendable (TransferEvent) -> Void)? = nil,
+             lines: (@Sendable (Data) -> Void)? = nil) async throws -> Data {
         try launch()
-        let output = Task.detached { self.stdout.fileHandleForReading.readDataToEndOfFile() }
-        let errors = Task.detached { self.stderr.fileHandleForReading.readDataToEndOfFile() }
+        let output = Task.detached { () -> Data in
+            guard progress != nil || lines != nil else { return self.stdout.fileHandleForReading.readDataToEndOfFile() }
+            var pending = Data()
+            var complete = Data()
+            while let chunk = try? self.stdout.fileHandleForReading.read(upToCount: 65536), !chunk.isEmpty {
+                pending.append(chunk)
+                while let newline = pending.firstIndex(of: 10) {
+                    let line = pending[..<newline]
+                    lines?(Data(line))
+                    if let event = try? JSONDecoder().decode(TransferEvent.self, from: Data(line)) {
+                        if event.event == "complete" { complete = Data(line) }
+                        progress?(event)
+                    }
+                    pending.removeSubrange(...newline)
+                }
+                if pending.count > 1_048_576 { self.cancel(); break }
+            }
+            return complete
+        }
+        let errors = Task.detached {
+            // A forwarding can run for hours. Drain diagnostics without retaining
+            // an unbounded history of failed SSH connections.
+            var tail = Data()
+            while let chunk = try? self.stderr.fileHandleForReading.read(upToCount: 65536), !chunk.isEmpty {
+                tail.append(chunk)
+                if tail.count > 65536 { tail.removeFirst(tail.count - 65536) }
+            }
+            return tail
+        }
         let data = await output.value
         let diagnostic = await errors.value
         process.waitUntilExit()
         try Task.checkCancellation()
         if process.terminationStatus != 0 {
             let message = String(decoding: diagnostic, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-            throw QueryError(message.isEmpty ? "The SSH command exited with status \(process.terminationStatus)." : message)
+            throw QueryError(message.isEmpty ? "The remote command exited with status \(process.terminationStatus)." : message)
         }
         return data
     }

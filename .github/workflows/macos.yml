@@ -13,11 +13,13 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
+      - name: Check GUI workspace behavior
+        run: bash macos/test.sh
       - uses: actions/cache/restore@v4
         id: ghostty-cache
         with:
           path: macos/.build/ghostty-v1.3.1-*
-          key: ghostty-v1.3.1-macos-15-${{ runner.arch }}
+          key: ghostty-v1.3.1-archive-v2-macos-15-${{ runner.arch }}
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29
         if: steps.ghostty-cache.outputs.cache-hit != 'true'
         with:

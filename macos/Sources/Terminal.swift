@@ -1,6 +1,5 @@
 import AppKit
 import GhosttyKit
-import SwiftUI
 
 final class GhosttyRuntime {
     static let shared = GhosttyRuntime()
@@ -25,8 +24,15 @@ final class GhosttyRuntime {
             }
         }
         callbacks.action_cb = { _, target, action in
-            guard action.tag == GHOSTTY_ACTION_RENDER, target.tag == GHOSTTY_TARGET_SURFACE,
+            guard target.tag == GHOSTTY_TARGET_SURFACE,
                   let surface = target.target.surface else { return false }
+            if action.tag == GHOSTTY_ACTION_SHOW_CHILD_EXITED,
+               let userdata = ghostty_surface_userdata(surface) {
+                let view = Unmanaged<TerminalSurface>.fromOpaque(userdata).takeUnretainedValue()
+                DispatchQueue.main.async { view.onExit() }
+                return false
+            }
+            guard action.tag == GHOSTTY_ACTION_RENDER else { return false }
             ghostty_surface_draw(surface)
             return true
         }
@@ -42,26 +48,10 @@ final class GhosttyRuntime {
     }
 }
 
-struct TerminalView: NSViewRepresentable {
-    let command: String
-    let visible: Bool
-    let onClose: () -> Void
-
-    func makeNSView(context: Context) -> TerminalSurface {
-        TerminalSurface(command: command, onClose: onClose)
-    }
-
-    func updateNSView(_ view: TerminalSurface, context: Context) {
-        view.setVisible(visible)
-    }
-
-    static func dismantleNSView(_ view: TerminalSurface, coordinator: ()) {
-        view.close()
-    }
-}
-
 final class TerminalSurface: NSView, NSTextInputClient {
     let onClose: () -> Void
+    let onExit: () -> Void
+    private let onFocus: () -> Void
     private let command: String
     private var surface: ghostty_surface_t?
     private var visible = false
@@ -74,9 +64,12 @@ final class TerminalSurface: NSView, NSTextInputClient {
     private var interpreting = false
     private var didCommand = false
 
-    init(command: String, onClose: @escaping () -> Void) {
+    init(command: String, onClose: @escaping () -> Void, onFocus: @escaping () -> Void = {},
+         onExit: @escaping () -> Void = {}) {
         self.command = command
         self.onClose = onClose
+        self.onFocus = onFocus
+        self.onExit = onExit
         super.init(frame: .zero)
     }
 
@@ -105,6 +98,7 @@ final class TerminalSurface: NSView, NSTextInputClient {
 
     override func becomeFirstResponder() -> Bool {
         if let surface { ghostty_surface_set_focus(surface, true) }
+        DispatchQueue.main.async { [weak self] in self?.onFocus() }
         return super.becomeFirstResponder()
     }
 
@@ -113,11 +107,14 @@ final class TerminalSurface: NSView, NSTextInputClient {
         return super.resignFirstResponder()
     }
 
-    func setVisible(_ visible: Bool) {
+    func setVisible(_ visible: Bool, focus: Bool = true) {
         guard self.visible != visible else { return }
         self.visible = visible
         if let surface { ghostty_surface_set_occlusion(surface, visible) }
-        if visible {
+        if !visible, window?.firstResponder === self {
+            window?.makeFirstResponder(nil)
+        }
+        if visible && focus {
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.visible else { return }
                 self.window?.makeFirstResponder(self)
@@ -329,6 +326,19 @@ final class TerminalSurface: NSView, NSTextInputClient {
         return window.convertToScreen(convert(NSRect(x: x, y: y, width: width, height: height), to: nil))
     }
 
+    func viewportText() -> String? {
+        guard let surface else { return nil }
+        let viewport = ghostty_selection_s(
+            top_left: ghostty_point_s(tag: GHOSTTY_POINT_VIEWPORT, coord: GHOSTTY_POINT_COORD_TOP_LEFT, x: 0, y: 0),
+            bottom_right: ghostty_point_s(tag: GHOSTTY_POINT_VIEWPORT, coord: GHOSTTY_POINT_COORD_BOTTOM_RIGHT, x: 0, y: 0),
+            rectangle: false
+        )
+        var text = ghostty_text_s()
+        guard ghostty_surface_read_text(surface, viewport, &text) else { return nil }
+        defer { ghostty_surface_free_text(surface, &text) }
+        return String(decoding: UnsafeRawBufferPointer(start: text.text, count: Int(text.text_len)), as: UTF8.self)
+    }
+
     static func checkRenderer(command: String) -> Bool {
         guard let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String else {
             return false
@@ -344,22 +354,15 @@ final class TerminalSurface: NSView, NSTextInputClient {
             terminal.close()
             window.orderOut(nil)
         }
-        guard let surface = terminal.surface else {
+        guard terminal.surface != nil else {
             FileHandle.standardError.write(Data("Could not create a Ghostty surface.\n".utf8))
             return false
         }
-        let viewport = ghostty_selection_s(
-            top_left: ghostty_point_s(tag: GHOSTTY_POINT_VIEWPORT, coord: GHOSTTY_POINT_COORD_TOP_LEFT, x: 0, y: 0),
-            bottom_right: ghostty_point_s(tag: GHOSTTY_POINT_VIEWPORT, coord: GHOSTTY_POINT_COORD_BOTTOM_RIGHT, x: 0, y: 0),
-            rectangle: false
-        )
         let deadline = Date().addingTimeInterval(8)
         var output = ""
         while Date() < deadline {
-            var text = ghostty_text_s()
-            if ghostty_surface_read_text(surface, viewport, &text) {
-                output = String(decoding: UnsafeRawBufferPointer(start: text.text, count: Int(text.text_len)), as: UTF8.self)
-                ghostty_surface_free_text(surface, &text)
+            if let content = terminal.viewportText() {
+                output = content
                 if output.contains("rmux \(version)") { return true }
             }
             RunLoop.current.run(until: Date().addingTimeInterval(0.05))

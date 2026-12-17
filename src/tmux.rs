@@ -5,7 +5,7 @@ use std::process::{ExitStatus, Output};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 
-use crate::SshConnection;
+use crate::RemoteConnection;
 
 const PANE_FIELDS: &[&str] = &[
     "session_id",
@@ -58,12 +58,12 @@ pub enum TmuxSocket {
 
 #[derive(Debug)]
 pub struct Tmux<'a> {
-    connection: &'a SshConnection,
+    connection: &'a dyn RemoteConnection,
     socket: Option<TmuxSocket>,
 }
 
 impl<'a> Tmux<'a> {
-    pub fn new(connection: &'a SshConnection, socket: Option<TmuxSocket>) -> Self {
+    pub fn new(connection: &'a dyn RemoteConnection, socket: Option<TmuxSocket>) -> Self {
         Self { connection, socket }
     }
 

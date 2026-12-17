@@ -1,17 +1,40 @@
 use std::io::{self, Write};
 use std::num::NonZeroU32;
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::Result;
-use clap::{Parser, Subcommand};
-use rmux::{Session, SshConnection, Tmux, TmuxSocket};
+use clap::{ArgGroup, Parser, Subcommand};
+use rmux::{RemoteConnection, Session, SshConnection, SsmConnection, Tmux, TmuxSocket};
 
 #[derive(Parser)]
 #[command(version, about)]
+#[command(group(ArgGroup::new("target").required(true).args(["host", "ssm_target"])))]
 struct Cli {
     /// OpenSSH host alias or user@host.
     #[arg(long, value_name = "HOST")]
-    host: String,
+    host: Option<String>,
+
+    /// Connect through native AWS Session Manager to an i-… or mi-… node.
+    #[arg(long, value_name = "INSTANCE_ID")]
+    ssm_target: Option<String>,
+
+    /// AWS Region for SSM (otherwise use AWS SDK configuration).
+    #[arg(long, requires = "ssm_target", conflicts_with = "host")]
+    region: Option<String>,
+
+    /// AWS profile for SSM (otherwise use the SDK default credential chain).
+    #[arg(long = "profile", requires = "ssm_target", conflicts_with = "host")]
+    aws_profile: Option<String>,
+
+    /// Private key file, passed to OpenSSH and SFTP with -i.
+    #[arg(
+        long,
+        value_name = "PATH",
+        requires = "host",
+        conflicts_with = "ssm_target"
+    )]
+    identity_file: Option<PathBuf>,
 
     /// Run tree and preview without SSH authentication prompts.
     #[arg(long)]
@@ -51,10 +74,19 @@ enum Command {
         /// Exact session name or session ID returned by tree.
         session: String,
     },
-    /// Open an interactive SSH shell.
+    /// Open an interactive SSH or SSM shell.
     Shell,
     /// Open an interactive SFTP client.
     Sftp,
+    /// Browse and transfer files over SFTP or native SSM.
+    Files {
+        #[command(subcommand)]
+        command: rmux::files::FileCommand,
+    },
+    /// Forward a remote TCP port to 127.0.0.1 on this machine.
+    Forward(rmux::forward::ForwardConfig),
+    /// Verify that the selected remote connection can execute a command.
+    Check,
 }
 
 fn main() -> ExitCode {
@@ -68,12 +100,25 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> Result<ExitCode> {
-    let connection = SshConnection::new(cli.host)?.with_batch_mode(cli.batch);
+    let connection: Box<dyn RemoteConnection> = if let Some(target) = cli.ssm_target {
+        Box::new(
+            SsmConnection::new(target)?
+                .with_region(cli.region)
+                .with_profile(cli.aws_profile),
+        )
+    } else {
+        let mut ssh = SshConnection::new(cli.host.expect("clap requires a connection target"))?
+            .with_batch_mode(cli.batch);
+        if let Some(path) = cli.identity_file {
+            ssh = ssh.with_identity_file(path);
+        }
+        Box::new(ssh)
+    };
     let socket = cli
         .socket_name
         .map(TmuxSocket::Name)
         .or_else(|| cli.socket_path.map(TmuxSocket::Path));
-    let tmux = Tmux::new(&connection, socket);
+    let tmux = Tmux::new(connection.as_ref(), socket);
 
     let status = match cli.command {
         Command::Tree { json } => {
@@ -96,6 +141,19 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Command::Attach { session } => tmux.attach(&session)?,
         Command::Shell => connection.shell()?,
         Command::Sftp => connection.sftp()?,
+        Command::Files { command } => {
+            connection.files(&command)?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        Command::Forward(config) => {
+            connection.forward(&config)?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        Command::Check => {
+            let output = connection.output(&["true"])?;
+            anyhow::ensure!(output.status.success(), "Remote connection check failed");
+            return Ok(ExitCode::SUCCESS);
+        }
     };
     Ok(ExitCode::from(status.code().unwrap_or(1) as u8))
 }
@@ -128,4 +186,54 @@ fn write_tree(out: &mut impl Write, sessions: &[Session]) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_transport_specific_options() {
+        for args in [
+            vec!["rmux", "--host", "devbox", "tree"],
+            vec![
+                "rmux",
+                "--ssm-target",
+                "i-1234abcd",
+                "--profile",
+                "dev",
+                "--region",
+                "us-west-2",
+                "shell",
+            ],
+        ] {
+            assert!(Cli::try_parse_from(args).is_ok());
+        }
+        for args in [
+            vec!["rmux", "tree"],
+            vec![
+                "rmux",
+                "--host",
+                "devbox",
+                "--ssm-target",
+                "i-1234abcd",
+                "tree",
+            ],
+            vec!["rmux", "--host", "devbox", "--profile", "dev", "tree"],
+            vec!["rmux", "--host", "devbox", "--region", "us-west-2", "tree"],
+            vec![
+                "rmux",
+                "--ssm-target",
+                "i-1234abcd",
+                "--identity-file",
+                "/key",
+                "tree",
+            ],
+        ] {
+            assert!(
+                Cli::try_parse_from(&args).is_err(),
+                "unexpectedly accepted: {args:?}"
+            );
+        }
+    }
 }

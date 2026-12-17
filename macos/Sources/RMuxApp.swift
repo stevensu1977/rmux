@@ -1,12 +1,18 @@
+import AppKit
 import SwiftUI
 
 @main
 @MainActor
 enum RMuxMain {
     static func main() {
+        if CommandLine.arguments.dropFirst().first == "--files-check" {
+            let output = CommandLine.arguments.dropFirst(2).first ?? "/tmp/rmux-files-check.png"
+            exit(FileBrowserView.checkRenderer(output: output) ? 0 : 1)
+        }
         if CommandLine.arguments.dropFirst().first == "--renderer-check" {
             guard let command = Remote.terminalCommand(host: "localhost", arguments: ["--version"]),
-                  TerminalSurface.checkRenderer(command: command) else {
+                  TerminalSurface.checkRenderer(command: command),
+                  TerminalGroup.checkRenderer(command: command) else {
                 FileHandle.standardError.write(Data("The embedded terminal did not display the bundled CLI output.\n".utf8))
                 exit(1)
             }
@@ -17,274 +23,883 @@ enum RMuxMain {
 }
 
 struct RMuxApp: App {
+    @NSApplicationDelegateAdaptor(RMuxLifecycle.self) private var lifecycle
     var body: some Scene {
         WindowGroup("RMux") {
             WorkspaceView()
-                .frame(minWidth: 780, minHeight: 460)
+                .frame(minWidth: 940, minHeight: 580)
+                .preferredColorScheme(.dark)
+                .tint(Workbench.accent)
         }
-        .defaultSize(width: 1140, height: 710)
+        .defaultSize(width: 1280, height: 800)
+        .windowStyle(.hiddenTitleBar)
+        .windowToolbarStyle(.unifiedCompact)
+        .commands { WorkspaceCommands() }
     }
 }
 
-private struct TerminalTab: Identifiable {
-    let id = UUID()
-    let title: String
-    let command: String
+private struct WorkspaceCommands: Commands {
+    @FocusedObject private var workspace: Workspace?
+
+    var body: some Commands {
+        CommandGroup(replacing: .newItem) {
+            Button("New Terminal Tab") { workspace?.openTerminal() }
+                .keyboardShortcut("t")
+                .disabled(workspace?.selectedProfile == nil)
+            Button("Close Pane") { workspace?.closeActivePane() }
+                .keyboardShortcut("w")
+                .disabled(workspace?.selectedTab == nil && workspace?.preview == nil && workspace?.showingFiles != true && workspace?.showingForwardings != true)
+            Button("Open Files") { workspace?.openFiles() }
+                .keyboardShortcut("f", modifiers: [.command, .shift])
+        }
+        CommandMenu("Terminal") {
+            Button("Split Right") { workspace?.splitTerminal(sideBySide: true) }
+                .keyboardShortcut("d")
+                .disabled(!canSplit)
+            Button("Split Down") { workspace?.splitTerminal(sideBySide: false) }
+                .keyboardShortcut("d", modifiers: [.command, .shift])
+                .disabled(!canSplit)
+            Divider()
+            Button("Next Tab") { workspace?.cycleTab(1) }
+                .keyboardShortcut("]", modifiers: [.command, .shift])
+                .disabled(workspace?.tabs.isEmpty != false)
+            Button("Previous Tab") { workspace?.cycleTab(-1) }
+                .keyboardShortcut("[", modifiers: [.command, .shift])
+                .disabled(workspace?.tabs.isEmpty != false)
+            Divider()
+            Button("Find Sessions") { workspace?.browse() }
+                .keyboardShortcut("r")
+                .disabled(workspace?.canFindSessions != true)
+            Button("Port Forwarding") { workspace?.openForwardings() }
+                .keyboardShortcut("p", modifiers: [.command, .shift])
+        }
+    }
+
+    private var canSplit: Bool { (workspace?.selectedTab?.panes.count ?? 4) < 4 }
 }
 
-private struct Preview {
-    let pane: Pane
-    var output: String?
-    var error: String?
+enum Workbench {
+    static let background = Color(red: 16 / 255, green: 19 / 255, blue: 24 / 255)
+    static let sidebar = Color(red: 23 / 255, green: 27 / 255, blue: 33 / 255)
+    static let raised = Color(red: 30 / 255, green: 35 / 255, blue: 42 / 255)
+    static let accent = Color(red: 133 / 255, green: 218 / 255, blue: 184 / 255)
+    static let line = Color.white.opacity(0.08)
 }
 
-@MainActor
-private final class Workspace: ObservableObject {
-    @Published private(set) var host: String?
-    @Published private(set) var sessions: [Session] = []
-    @Published private(set) var browsing = false
-    @Published private(set) var error: String?
-    @Published private(set) var preview: Preview?
-    @Published private(set) var tabs: [TerminalTab] = []
-    @Published var activeTab: UUID?
-
-    private var browseTask: Task<Void, Never>?
-    private var previewTask: Task<Void, Never>?
-
-    func browse(host: String) {
-        browseTask?.cancel()
-        closePreview()
-        if self.host != host { sessions = [] }
-        self.host = host
-        error = nil
-        browsing = true
-        browseTask = Task { [weak self] in
-            do {
-                let result = try await Remote.tree(host: host)
-                guard !Task.isCancelled else { return }
-                self?.sessions = result
-            } catch {
-                guard !Task.isCancelled else { return }
-                self?.sessions = []
-                self?.error = error.localizedDescription
-            }
-            self?.browsing = false
-        }
-    }
-
-    func showPreview(_ pane: Pane) {
-        guard let host else { return }
-        previewTask?.cancel()
-        preview = Preview(pane: pane)
-        previewTask = Task { [weak self] in
-            do {
-                let output = try await Remote.preview(host: host, pane: pane.id)
-                guard !Task.isCancelled else { return }
-                self?.preview?.output = output
-            } catch {
-                guard !Task.isCancelled else { return }
-                self?.preview?.error = error.localizedDescription
-            }
-        }
-    }
-
-    func closePreview() {
-        previewTask?.cancel()
-        preview = nil
-    }
-
-    func attach(_ session: Session) {
-        guard let host else { return }
-        openTerminal(host: host, title: "\(session.name) @ \(host)", arguments: ["attach", session.id])
-    }
-
-    func openTerminal(host: String, title: String, arguments: [String]) {
-        guard let command = Remote.terminalCommand(host: host, arguments: arguments) else {
-            error = "The bundled rmux executable is missing."
-            return
-        }
-        let tab = TerminalTab(title: title, command: command)
-        tabs.append(tab)
-        activeTab = tab.id
-    }
-
-    func closeTab(_ id: UUID) {
-        guard let index = tabs.firstIndex(where: { $0.id == id }) else { return }
-        tabs.remove(at: index)
-        if activeTab == id {
-            activeTab = tabs.isEmpty ? nil : tabs[min(index, tabs.count - 1)].id
-        }
-    }
-
-    func cancelQueries() {
-        browseTask?.cancel()
-        previewTask?.cancel()
+private extension ToolbarContent {
+    @ToolbarContentBuilder
+    func withoutToolbarGlass() -> some ToolbarContent {
+        if #available(macOS 26.0, *) { sharedBackgroundVisibility(.hidden) }
+        else { self }
     }
 }
 
 @MainActor
 private struct WorkspaceView: View {
-    @AppStorage("sshHost") private var sshHost = ""
-    @StateObject private var workspace = Workspace()
+    @StateObject private var workspace: Workspace
+    @State private var editingProfile: HostProfile?
+    @State private var expandedSessions: Set<String> = []
+    @State private var expandedWindows: Set<String> = []
 
-    private var host: String { sshHost.trimmingCharacters(in: .whitespacesAndNewlines) }
+    init() {
+        _workspace = StateObject(wrappedValue: CommandLine.arguments.contains("--ui-check")
+                                 ? Self.visualFixture() : Workspace())
+    }
 
     var body: some View {
         HSplitView {
-            sidebar.frame(minWidth: 245, idealWidth: 280, maxWidth: 380)
-            terminalArea.frame(minWidth: 350, maxWidth: .infinity, maxHeight: .infinity)
-            if let preview = workspace.preview {
-                previewArea(preview).frame(minWidth: 245, idealWidth: 340, maxWidth: 480)
+            sidebar.frame(minWidth: 250, idealWidth: 280, maxWidth: 360)
+            terminalArea.frame(minWidth: 420, maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .background(Workbench.background)
+        .toolbar { toolbar }
+        .focusedSceneObject(workspace)
+        .sheet(item: $editingProfile) { profile in
+            HostEditor(profile: profile) {
+                let fromFiles = workspace.showingFiles
+                workspace.saveProfile($0)
+                if fromFiles { workspace.openFiles(profile: $0) }
+                else { workspace.openHost($0.id) }
             }
         }
+        .onChange(of: workspace.selectedHostID) { _, _ in
+            expandedSessions = []
+            expandedWindows = []
+        }
+        .onChange(of: workspace.sessions.map(\.id)) { _, ids in
+            expandedSessions.formUnion(ids)
+            expandedWindows.formUnion(workspace.sessions.flatMap { $0.windows.map(\.id) })
+        }
         .onDisappear(perform: workspace.cancelQueries)
+        .task {
+            if let flag = CommandLine.arguments.firstIndex(of: "--ui-check"),
+               CommandLine.arguments.indices.contains(flag + 1) {
+                await checkWindow(output: CommandLine.arguments[flag + 1])
+            }
+        }
+    }
+
+    private static func visualFixture() -> Workspace {
+        let suite = "rmux-visual-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        let files = FilesStore(local: FilePane(listing: FileListing(path: "/Users/developer/Downloads", entries: []))) { profile, local in
+            FileWorkspace(profile: profile, local: local,
+                          remote: FilePane(profile: profile, listing: FileListing(
+                            path: profile.connectionType == .ssm ? "/home/ssm-user" : "/home/ubuntu", entries: [])))
+        }
+        let workspace = Workspace(defaults: defaults, checkConnection: { _ in },
+                                  loadSessions: { profile in
+            [Session(id: "$0", name: "Development", attachedClients: 1, windows: [
+                Window(id: "@0", index: 0, name: "workspace", active: true, panes: [
+                    Pane(id: "%0", index: 0, active: true, command: "zsh", cwd: "/home/\(profile.connectionType == .ssm ? "ssm-user" : "ubuntu")", pid: 42)
+                ])
+            ])]
+        }, fileBrowser: files)
+        let ssh = HostProfile(name: "Development", destination: "ubuntu@devbox")
+        let ssm = HostProfile(name: "Private instance", destination: "i-0123456789abcdef0",
+                              connectionType: .ssm, awsRegion: "us-west-2")
+        workspace.saveProfile(ssh); workspace.saveProfile(ssm)
+        workspace.forwardings.save(ForwardRule(name: "Web preview", hostID: ssh.id, localPort: 8080, remotePort: 3000))
+        workspace.forwardings.save(ForwardRule(name: "Private dashboard", hostID: ssm.id, localPort: 8765, remotePort: 8765))
+        workspace.openHost(ssm.id)
+        defaults.removePersistentDomain(forName: suite)
+        return workspace
+    }
+
+    private func checkWindow(output: String) async {
+        try? await Task.sleep(for: .seconds(1))
+        guard let window = NSApplication.shared.windows.first(where: { $0.isVisible }) else { exit(1) }
+        func capture(_ path: String) -> Bool {
+            guard let frame = window.contentView?.superview else { return false }
+            frame.layoutSubtreeIfNeeded()
+            frame.needsDisplay = true
+            frame.displayIfNeeded()
+            guard let bitmap = frame.bitmapImageRepForCachingDisplay(in: frame.bounds) else { return false }
+            frame.cacheDisplay(in: frame.bounds, to: bitmap)
+            guard let data = bitmap.representation(using: .png, properties: [:]) else { return false }
+            do { try data.write(to: URL(fileURLWithPath: path)) } catch { return false }
+            // Catch an empty main pane, including scroll views extending under the titlebar.
+            var rendered = 0
+            for x in [0.55, 0.70, 0.85] {
+                for y in [0.35, 0.55, 0.75] {
+                    if let color = bitmap.colorAt(x: Int(Double(bitmap.pixelsWide) * x),
+                                                  y: Int(Double(bitmap.pixelsHigh) * y))?.usingColorSpace(.deviceRGB),
+                       color.alphaComponent > 0.5,
+                       color.redComponent + color.greenComponent + color.blueComponent > 0.03 {
+                        rendered += 1
+                    }
+                }
+            }
+            return rendered >= 6
+        }
+        guard capture(output) else { exit(1) }
+        workspace.openForwardings()
+        try? await Task.sleep(for: .milliseconds(400))
+        guard capture((output as NSString).deletingPathExtension + "-forwarding.png") else { exit(1) }
+        workspace.closeForwardings()
+        try? await Task.sleep(for: .milliseconds(400))
+        let welcome = (output as NSString).deletingPathExtension + "-welcome.png"
+        guard !workspace.canFindSessions, capture(welcome) else { exit(1) }
+        workspace.connectHost()
+        for _ in 0..<100 {
+            if workspace.canFindSessions { break }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        guard workspace.canFindSessions, workspace.tabs.isEmpty else { exit(1) }
+        workspace.browse()
+        for _ in 0..<100 {
+            if workspace.hasBrowsed { break }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        try? await Task.sleep(for: .milliseconds(300))
+        guard workspace.sessions.count == 1,
+              capture((output as NSString).deletingPathExtension + "-host.png") else { exit(1) }
+        workspace.openHost(workspace.profiles[0].id)
+        try? await Task.sleep(for: .milliseconds(300))
+        guard !workspace.canFindSessions, workspace.sessions.isEmpty,
+              capture((output as NSString).deletingPathExtension + "-other-host.png") else { exit(1) }
+        workspace.toggleHostExpansion(workspace.profiles[0].id)
+        try? await Task.sleep(for: .milliseconds(300))
+        guard workspace.expandedHostID == nil,
+              capture((output as NSString).deletingPathExtension + "-collapsed.png") else { exit(1) }
+        workspace.openFiles()
+        try? await Task.sleep(for: .milliseconds(300))
+        guard workspace.showingFiles, workspace.fileBrowser.choosingHost,
+              capture((output as NSString).deletingPathExtension + "-files.png") else { exit(1) }
+        workspace.fileBrowser.select(workspace.profiles[1])
+        workspace.selectHost(workspace.profiles[0].id)
+        try? await Task.sleep(for: .milliseconds(300))
+        guard workspace.files?.profile == workspace.profiles[1],
+              capture((output as NSString).deletingPathExtension + "-files-ssm.png") else { exit(1) }
+        try? Data("Host and independent Files UI checks passed.\n".utf8).write(to: URL(fileURLWithPath: output + ".passed"))
+        exit(0)
+    }
+
+    @ToolbarContentBuilder
+    private var toolbar: some ToolbarContent {
+        brandItem.withoutToolbarGlass()
+        contextItem.withoutToolbarGlass()
+        actionItems.withoutToolbarGlass()
+    }
+
+    private var actionItems: some ToolbarContent {
+        ToolbarItemGroup(placement: .primaryAction) {
+            Button { workspace.openForwardings() } label: { Label("Port Forwarding", systemImage: "arrow.left.arrow.right") }
+                .help("Port forwarding (⇧⌘P)")
+            Button { workspace.openFiles() } label: { Label("Files", systemImage: "folder") }
+                .help("Open files (⇧⌘F)")
+            Button { workspace.openTerminal() } label: { Label("New Terminal Tab", systemImage: "plus") }
+                .disabled(workspace.selectedProfile == nil)
+                .help("New terminal tab (⌘T)")
+            Button { workspace.splitTerminal(sideBySide: true) } label: {
+                Label("Split Right", systemImage: "rectangle.split.2x1")
+            }
+            .disabled(workspace.selectedTab == nil || workspace.selectedTab!.panes.count >= 4)
+            .help("Split right (⌘D)")
+            Button { workspace.splitTerminal(sideBySide: false) } label: {
+                Label("Split Down", systemImage: "rectangle.split.1x2")
+            }
+            .disabled(workspace.selectedTab == nil || workspace.selectedTab!.panes.count >= 4)
+            .help("Split down (⇧⌘D)")
+        }
+    }
+
+    private var brandItem: some ToolbarContent {
+        ToolbarItem(placement: .navigation) {
+            HStack(spacing: 7) {
+                Image(systemName: "terminal.fill").font(.system(size: 14)).foregroundStyle(Workbench.accent)
+                Text("RMux").font(.system(size: 13, weight: .semibold))
+            }
+            .padding(.horizontal, 6).frame(height: 28).fixedSize()
+        }
+    }
+
+    private var contextItem: some ToolbarContent {
+        ToolbarItem(placement: .principal) {
+            Group {
+                if workspace.showingForwardings {
+                    Text("Port Forwarding")
+                } else if workspace.showingFiles {
+                    Text("Files")
+                } else if let preview = workspace.preview {
+                    Text("\(preview.session.name)  /  \(preview.profile.connectionSummary)")
+                } else if (workspace.showingHost || workspace.tabs.isEmpty), let profile = workspace.selectedProfile {
+                    Text("\(profile.displayName)  /  \(profile.shellLabel)")
+                } else if let tab = workspace.selectedTab {
+                    Text("\(tab.title)  /  \(tab.profile.connectionSummary)")
+                } else {
+                    Text("Remote workspace")
+                }
+            }
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(.secondary)
+            .lineLimit(1).truncationMode(.middle)
+            .padding(.horizontal, 12).frame(maxWidth: 420).frame(height: 28)
+        }
     }
 
     private var sidebar: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            VStack(alignment: .leading, spacing: 8) {
-                TextField("SSH host or alias", text: $sshHost)
-                    .textFieldStyle(.roundedBorder)
-                    .onSubmit(browse)
-                HStack {
-                    Button("Find Sessions", action: browse)
-                        .buttonStyle(.borderedProminent)
-                    Spacer(minLength: 0)
-                    Button("SSH") { workspace.openTerminal(host: host, title: host, arguments: ["shell"]) }
-                    Button("SFTP") { workspace.openTerminal(host: host, title: "SFTP @ \(host)", arguments: ["sftp"]) }
-                }
-                .disabled(host.isEmpty)
-            }
-            .padding(12)
-            Divider()
+        VStack(spacing: 0) {
+            HStack {
+                sectionLabel("HOSTS")
+                Spacer()
+                Button { addHost() } label: { Image(systemName: "plus") }
+                    .buttonStyle(.plain).help("Add host").accessibilityLabel("Add host")
+            }.padding(.horizontal, 16).padding(.top, 20).padding(.bottom, 10)
 
-            if workspace.browsing {
-                ProgressView().controlSize(.small).padding(12)
+            ScrollView {
+                LazyVStack(spacing: 6) {
+                    ForEach(workspace.profiles) { profile in hostRow(profile) }
+                    if workspace.profiles.isEmpty {
+                        Button(action: addHost) {
+                            Label("Add your first host", systemImage: "plus.circle")
+                                .frame(maxWidth: .infinity, alignment: .leading).padding(10)
+                        }.buttonStyle(.plain).foregroundStyle(Workbench.accent)
+                    }
+                }.padding(.horizontal, 8)
             }
-            if let error = workspace.error {
-                ScrollView {
-                    Text(error)
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(12)
-                }
-            } else if workspace.sessions.isEmpty, workspace.host != nil, !workspace.browsing {
-                Text("No tmux sessions found.").foregroundStyle(.secondary).padding(12)
-            } else {
-                List(workspace.sessions) { session in
-                    sessionRow(session)
-                }
-                .listStyle(.sidebar)
-            }
-            Spacer(minLength: 0)
+
+            Divider().overlay(Workbench.line)
+            Button { workspace.openFiles() } label: {
+                HStack(spacing: 11) {
+                    Image(systemName: "folder").font(.system(size: 17)).foregroundStyle(Workbench.accent)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Files").font(.system(size: 12, weight: .medium))
+                        Text("Local ↔ Remote · SSH & SSM").font(.system(size: 10)).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Image(systemName: "chevron.right").font(.system(size: 9)).foregroundStyle(.tertiary)
+                }.padding(.horizontal, 16).frame(height: 64).contentShape(Rectangle())
+                    .background(workspace.showingFiles ? Workbench.raised : .clear)
+            }.buttonStyle(.plain).help("Files (⇧⌘F)")
+            Divider().overlay(Workbench.line)
+            Button { workspace.openForwardings() } label: {
+                HStack(spacing: 11) {
+                    Image(systemName: "arrow.left.arrow.right").font(.system(size: 17))
+                        .foregroundStyle(Workbench.accent)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Port Forwarding").font(.system(size: 12, weight: .medium))
+                        Text("Saved rules · SSH & SSM").font(.system(size: 10)).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Image(systemName: "chevron.right").font(.system(size: 9)).foregroundStyle(.tertiary)
+                }.padding(.horizontal, 16).frame(height: 64).contentShape(Rectangle())
+                    .background(workspace.showingForwardings ? Workbench.raised : .clear)
+            }.buttonStyle(.plain).help("Port forwarding (⇧⌘P)")
         }
-        .background(.regularMaterial)
+        .background(Workbench.sidebar)
     }
 
-    private func browse() {
-        if !host.isEmpty { workspace.browse(host: host) }
+    private func sectionLabel(_ text: String) -> some View {
+        Text(text).font(.system(size: 10, weight: .semibold, design: .monospaced))
+            .tracking(1.8).foregroundStyle(.secondary)
+    }
+
+    private func addHost() { editingProfile = HostProfile(name: "", destination: "") }
+
+    private func hostRow(_ profile: HostProfile) -> some View {
+        let selected = workspace.selectedHostID == profile.id && !workspace.showingForwardings && !workspace.showingFiles
+        let expanded = workspace.expandedHostID == profile.id
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 0) {
+                Button { workspace.openHost(profile.id) } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: profile.connectionType == .ssm ? "cloud" : "server.rack")
+                            .font(.system(size: 17)).foregroundStyle(selected ? Workbench.accent : .secondary)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(profile.displayName).font(.system(size: 13, weight: .medium))
+                            Text("\(profile.shellLabel) · \(profile.connectionSummary)")
+                                .font(.system(size: 10, design: .monospaced)).foregroundStyle(.secondary)
+                        }.lineLimit(1)
+                        Spacer(minLength: 0)
+                        Circle().fill(connectionColor(profile)).frame(width: 5, height: 5)
+                            .help(workspace.connectionState(for: profile).label)
+                    }.padding(10).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .simultaneousGesture(TapGesture(count: 2).onEnded { workspace.toggleHostExpansion(profile.id) })
+                .help("Click to select · Double-click to expand or collapse")
+                .contextMenu {
+                    Button("Edit Host…") { editingProfile = profile }
+                    Button("Open in Files") { workspace.openFiles(profile: profile) }
+                    if workspace.connectionState(for: profile) != .disconnected {
+                        Button("Disconnect") { workspace.disconnectHost(profile.id) }
+                            .help("Stop checking this host. Open terminals, files and forwarding keep running.")
+                    }
+                    Button("Remove Host", role: .destructive) { workspace.removeProfile(profile.id) }
+                }
+                Button { workspace.toggleHostExpansion(profile.id) } label: {
+                    Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 9)).foregroundStyle(.secondary).frame(width: 28, height: 48)
+                        .contentShape(Rectangle())
+                }.buttonStyle(.plain).help(expanded ? "Collapse host" : "Expand host")
+                    .accessibilityLabel(expanded ? "Collapse \(profile.displayName)" : "Expand \(profile.displayName)")
+            }.background(selected ? Workbench.raised : .clear, in: RoundedRectangle(cornerRadius: 7))
+            if expanded { hostContents(profile).padding(.leading, 22).padding(.trailing, 4).padding(.bottom, 12) }
+        }
+    }
+
+    private func hostContents(_ profile: HostProfile) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                if workspace.connectionState(for: profile) == .connecting {
+                    ProgressView().controlSize(.mini)
+                } else {
+                    Circle().fill(connectionColor(profile)).frame(width: 5, height: 5)
+                }
+                Text(workspace.connectionState(for: profile).label).font(.system(size: 10)).foregroundStyle(.secondary)
+                Spacer(minLength: 0)
+                if workspace.connectionState(for: profile) != .connected {
+                    Button(workspace.connectionState(for: profile) == .failed ? "Retry" : "Connect") {
+                        workspace.connectHost()
+                    }
+                    .buttonStyle(.plain).font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(Workbench.accent).disabled(workspace.connectingHosts.contains(profile.id))
+                }
+            }.padding(.top, 10)
+            sidebarAction("Terminal", systemImage: "terminal") { workspace.openTerminal() }
+            Divider().overlay(Workbench.line)
+            hostSessions
+        }
+        .padding(.leading, 12)
+        .overlay(alignment: .leading) { Workbench.line.frame(width: 1) }
+    }
+
+    private func sidebarAction(_ title: String, systemImage: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Label(title, systemImage: systemImage).font(.system(size: 12))
+                .frame(maxWidth: .infinity, alignment: .leading).frame(height: 24).contentShape(Rectangle())
+        }.buttonStyle(.plain)
+    }
+
+    private var hostSessions: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 7) {
+                Image(systemName: "rectangle.stack").foregroundStyle(Workbench.accent)
+                Text("Tmux Sessions").font(.system(size: 12, weight: .medium))
+                Spacer(minLength: 0)
+                if workspace.browsing { ProgressView().controlSize(.mini) }
+                Button { workspace.browse() } label: { Image(systemName: "arrow.clockwise") }
+                    .buttonStyle(.plain).disabled(!workspace.canFindSessions || workspace.browsing)
+                    .help("Find sessions on this host (⌘R)").accessibilityLabel("Find sessions")
+            }
+            if let profile = workspace.selectedProfile {
+                Text(profile.socketKind == .standard ? "Current remote user · default socket" : "Current remote user · \(profile.socket)")
+                    .font(.system(size: 10)).foregroundStyle(.tertiary).lineLimit(1).truncationMode(.middle)
+            }
+            if let error = workspace.error { connectionError(error) }
+            if !workspace.sessions.isEmpty {
+                TextField("Filter sessions", text: $workspace.search)
+                    .textFieldStyle(.roundedBorder).controlSize(.small)
+                ForEach(workspace.filteredSessions) { session in sessionRow(session) }
+                if workspace.filteredSessions.isEmpty {
+                    Text("No matching sessions").font(.caption).foregroundStyle(.secondary)
+                }
+            } else {
+                sessionEmptyState
+            }
+            if let date = workspace.refreshedAt {
+                HStack(spacing: 4) {
+                    Text("Updated")
+                    Text(date, style: .time)
+                }.font(.system(size: 10)).foregroundStyle(.tertiary)
+            }
+        }
+    }
+
+    private func connectionColor(_ profile: HostProfile) -> Color {
+        switch workspace.connectionState(for: profile) {
+        case .connected: return Workbench.accent
+        case .failed: return .orange
+        case .connecting: return .yellow
+        case .disconnected: return .gray.opacity(0.5)
+        }
+    }
+
+    @ViewBuilder
+    private var sessionEmptyState: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if workspace.selectedProfile == nil {
+                Text("Your remote work, in one place.").font(.callout).foregroundStyle(.secondary)
+            } else if workspace.browsing {
+                Text("Looking for remote sessions…").font(.callout).foregroundStyle(.secondary)
+            } else if workspace.hasBrowsed, workspace.error == nil {
+                Text("No tmux sessions found.").font(.callout)
+                Text("Open a terminal to start a session with tmux new -s work, then refresh.")
+                    .font(.caption).foregroundStyle(.secondary)
+            } else if workspace.error == nil {
+                Text("Discover sessions on this host.")
+                    .font(.caption).foregroundStyle(.secondary)
+                Button("Find Sessions") { workspace.browse() }.controlSize(.small)
+                    .disabled(!workspace.canFindSessions)
+                if !workspace.canFindSessions {
+                    Text("Connect this host to find sessions.").font(.caption).foregroundStyle(.tertiary)
+                }
+            }
+        }.frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func connectionError(_ message: String) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label("Couldn't load sessions", systemImage: "exclamationmark.triangle")
+                .font(.system(size: 12, weight: .semibold)).foregroundStyle(.orange)
+            ScrollView {
+                Text(message).font(.system(size: 11, design: .monospaced))
+                    .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+            }.frame(maxHeight: 100)
+            Text(workspace.selectedProfile?.connectionType == .ssm
+                 ? "Check your AWS profile and SSM permissions. If an SSO token has expired, refresh your profile's login. Sessions belong to the SSM Run As user."
+                 : "For host verification or authentication, open SSH first and follow the prompts. Session discovery uses an SSH key or agent.")
+                .font(.caption).foregroundStyle(.secondary)
+            HStack {
+                Button("Open \(workspace.selectedProfile?.shellLabel ?? "Terminal")") { workspace.openTerminal() }
+                Button("Retry") { workspace.browse() }.disabled(workspace.browsing || !workspace.canFindSessions)
+            }.controlSize(.small)
+        }.padding(12).background(.orange.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
+            .padding(.bottom, 4)
+    }
+
+    private func expansion(_ id: String, in set: Binding<Set<String>>) -> Binding<Bool> {
+        Binding(get: { set.wrappedValue.contains(id) }, set: { expanded in
+            if expanded { set.wrappedValue.insert(id) } else { set.wrappedValue.remove(id) }
+        })
     }
 
     private func sessionRow(_ session: Session) -> some View {
-        DisclosureGroup {
-            ForEach(session.windows) { window in
-                DisclosureGroup {
-                    ForEach(window.panes) { pane in
-                        Button { workspace.showPreview(pane) } label: {
-                            Label(pane.label, systemImage: "terminal")
+        DisclosureGroup(isExpanded: expansion(session.id, in: $expandedSessions)) {
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(session.windows) { window in
+                    DisclosureGroup(isExpanded: expansion(window.id, in: $expandedWindows)) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            ForEach(window.panes) { pane in paneRow(pane, session: session) }
+                        }.padding(.top, 5)
+                    } label: {
+                        HStack(spacing: 6) {
+                            Text(String(window.index)).font(.system(size: 10, design: .monospaced)).foregroundStyle(.tertiary)
+                            Text(window.name).font(.system(size: 12)).lineLimit(1)
+                            if window.active { Circle().fill(Workbench.accent).frame(width: 4, height: 4) }
                         }
-                        .buttonStyle(.plain)
-                        .help(pane.cwd)
                     }
-                } label: {
-                    Text("\(window.index)  \(window.name)").lineLimit(1)
                 }
-            }
+            }.padding(.top, 7).padding(.leading, 2)
         } label: {
-            HStack {
-                Text(session.name).lineLimit(1)
-                Spacer(minLength: 4)
-                Button { workspace.attach(session) } label: {
-                    Image(systemName: "arrow.up.right.square")
+            HStack(spacing: 6) {
+                Text(session.name).font(.system(size: 13, weight: .medium)).lineLimit(1)
+                Text("\(session.windows.count)").font(.system(size: 10, design: .monospaced)).foregroundStyle(.tertiary)
+                Spacer(minLength: 0)
+                if session.attachedClients > 0 {
+                    Image(systemName: "person.crop.circle.badge.checkmark")
+                        .font(.caption).foregroundStyle(Workbench.accent)
+                        .help("\(session.attachedClients) attached clients")
                 }
-                .buttonStyle(.borderless)
-                .accessibilityLabel("Attach to \(session.name)")
-                .help("Attach to \(session.name)")
+                Button { workspace.attach(session) } label: { Image(systemName: "arrow.up.right.square") }
+                    .buttonStyle(.plain).foregroundStyle(Workbench.accent)
+                    .help("Attach to \(session.name)").accessibilityLabel("Attach to \(session.name)")
             }
         }
+        .padding(8)
+        .background(Workbench.raised.opacity(0.5), in: RoundedRectangle(cornerRadius: 7))
+        .contextMenu { Button("Attach to Session") { workspace.attach(session) } }
+    }
+
+    private func paneRow(_ pane: Pane, session: Session) -> some View {
+        Button { workspace.showPreview(pane, session: session) } label: {
+            HStack(alignment: .top, spacing: 7) {
+                Image(systemName: "terminal").font(.system(size: 11)).padding(.top, 2)
+                    .foregroundStyle(pane.active ? Workbench.accent : .secondary)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(pane.label).font(.system(size: 11, design: .monospaced))
+                    Text(pane.cwd).font(.system(size: 10)).foregroundStyle(.tertiary).truncationMode(.head)
+                }.lineLimit(1)
+                Spacer(minLength: 0)
+            }.padding(6).contentShape(Rectangle())
+                .background(workspace.preview?.pane.id == pane.id ? Workbench.accent.opacity(0.08) : .clear,
+                            in: RoundedRectangle(cornerRadius: 4))
+        }.buttonStyle(.plain).help("Preview \(pane.id) · \(pane.cwd)")
     }
 
     private var terminalArea: some View {
         VStack(spacing: 0) {
-            if workspace.tabs.isEmpty {
-                ContentUnavailableView("No Terminal Open", systemImage: "terminal", description: Text("Attach to a tmux session or open SSH."))
-            } else {
-                ScrollView(.horizontal) {
-                    HStack(spacing: 8) {
-                        ForEach(workspace.tabs) { tab in
-                            HStack(spacing: 5) {
-                                Button(tab.title) { workspace.activeTab = tab.id }
-                                    .buttonStyle(.plain)
-                                    .lineLimit(1)
-                                Button { workspace.closeTab(tab.id) } label: {
-                                    Image(systemName: "xmark").font(.caption2)
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel("Close \(tab.title)")
+            if !workspace.tabs.isEmpty {
+                tabBar
+                Rectangle().fill(Workbench.line).frame(height: 1)
+            }
+            ZStack {
+                ForEach(workspace.tabs) { tab in
+                    let selected = workspace.activeTab == tab.id && workspace.preview == nil && !workspace.showingFiles && !workspace.showingForwardings && !workspace.showingHost
+                    TerminalGroupView(tab: tab, visible: selected,
+                                      onFocus: { workspace.focusPane(tab: tab.id, pane: $0) },
+                                      onClose: { workspace.closePane(tab: tab.id, pane: $0) },
+                                      onExit: { workspace.terminalExited(tab: tab.id, pane: $0) })
+                        .opacity(selected ? 1 : 0).allowsHitTesting(selected).accessibilityHidden(!selected)
+                }
+                if workspace.showingForwardings {
+                    ForwardingView(store: workspace.forwardings, profiles: workspace.profiles,
+                                   selectedHost: workspace.selectedHostID, onClose: workspace.closeForwardings)
+                } else if workspace.showingFiles {
+                    FileBrowserView(store: workspace.fileBrowser, profiles: workspace.profiles, onAddHost: addHost, onClose: workspace.closeFiles)
+                } else if let preview = workspace.preview {
+                    previewArea(preview)
+                } else if workspace.showingHost || workspace.tabs.isEmpty {
+                    if let profile = workspace.selectedProfile { hostOverview(profile) }
+                    else { welcome }
+                }
+            }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            if !workspace.tabs.isEmpty && workspace.preview == nil && !workspace.showingFiles && !workspace.showingForwardings && !workspace.showingHost {
+                statusBar
+            }
+        }.background(Workbench.background)
+    }
+
+    private var tabBar: some View {
+        HStack(spacing: 0) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 0) {
+                    ForEach(workspace.tabs) { tab in
+                        HStack(spacing: 8) {
+                            Button { workspace.selectTab(tab.id) } label: {
+                                HStack(spacing: 7) {
+                                    Image(systemName: "terminal").foregroundStyle(Workbench.accent)
+                                    Text(tab.title).lineLimit(1)
+                                    if tab.panes.count > 1 {
+                                        Text("\(tab.panes.count)").foregroundStyle(.secondary)
+                                    }
+                                }.frame(maxWidth: 180).contentShape(Rectangle())
+                            }.buttonStyle(.plain)
+                            Button { workspace.closeTab(tab.id) } label: {
+                                Image(systemName: "xmark").font(.system(size: 9)).foregroundStyle(.secondary)
+                            }.buttonStyle(.plain).accessibilityLabel("Close \(tab.title)")
+                        }
+                        .font(.system(size: 12)).padding(.horizontal, 14).frame(height: 40)
+                        .background(workspace.activeTab == tab.id && !workspace.showingFiles && workspace.preview == nil && !workspace.showingForwardings && !workspace.showingHost ? Workbench.background : Workbench.sidebar)
+                        .overlay(alignment: .top) {
+                            if workspace.activeTab == tab.id && !workspace.showingFiles && workspace.preview == nil && !workspace.showingForwardings && !workspace.showingHost { Workbench.accent.frame(height: 2) }
+                        }
+                        .overlay(alignment: .trailing) { Workbench.line.frame(width: 1) }
+                        .help(tab.profile.connectionSummary)
+                    }
+                }
+            }
+            Button { workspace.openTerminal() } label: { Image(systemName: "plus").frame(width: 36, height: 40) }
+                .buttonStyle(.plain).disabled(workspace.selectedProfile == nil)
+                .help("New terminal tab (⌘T)").accessibilityLabel("New terminal tab")
+        }.background(Workbench.sidebar)
+    }
+
+    private var statusBar: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "terminal").foregroundStyle(Workbench.accent)
+            Text(workspace.selectedTab?.profile.connectionSummary ?? "")
+            Spacer()
+            Text("⌘T  new tab").foregroundStyle(.tertiary)
+            Text("⌘D  split").foregroundStyle(.tertiary)
+        }.font(.system(size: 10, design: .monospaced)).foregroundStyle(.secondary)
+            .padding(.horizontal, 14).frame(height: 28)
+            .background(Workbench.sidebar)
+    }
+
+    private func hostOverview(_ profile: HostProfile) -> some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 14) {
+                Image(systemName: profile.connectionType == .ssm ? "cloud" : "server.rack")
+                    .font(.system(size: 27)).foregroundStyle(Workbench.accent)
+                    .frame(width: 56, height: 56)
+                    .background(Workbench.raised, in: RoundedRectangle(cornerRadius: 12))
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(profile.displayName).font(.system(size: 26, weight: .semibold))
+                    Text("\(profile.shellLabel) · \(profile.connectionSummary)")
+                        .font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                }
+            }.frame(maxWidth: 580, alignment: .leading)
+                .padding(.horizontal, 36).padding(.vertical, 24).frame(maxWidth: .infinity)
+            Divider().overlay(Workbench.line)
+            hostOverviewBody(profile)
+        }.frame(maxWidth: .infinity, maxHeight: .infinity).background(Workbench.background)
+    }
+
+    private func hostOverviewBody(_ profile: HostProfile) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 24) {
+                VStack(alignment: .leading, spacing: 18) {
+                    HStack(spacing: 10) {
+                        Circle().fill(connectionColor(profile)).frame(width: 6, height: 6)
+                        Text(workspace.connectionState(for: profile).label)
+                            .font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary)
+                        Spacer()
+                        if workspace.connectionState(for: profile) != .connected {
+                            Button(workspace.connectionState(for: profile) == .failed ? "Retry Connection" : "Connect") {
+                                workspace.connectHost()
                             }
-                            .padding(6)
-                            .background(workspace.activeTab == tab.id ? Color.accentColor.opacity(0.16) : .clear, in: RoundedRectangle(cornerRadius: 5))
+                            .buttonStyle(.borderedProminent).foregroundStyle(Workbench.background)
+                            .disabled(workspace.connectingHosts.contains(profile.id))
                         }
                     }
-                    .padding(6)
-                }
-                Divider()
-                ZStack {
-                    ForEach(workspace.tabs) { tab in
-                        let selected = workspace.activeTab == tab.id
-                        TerminalView(command: tab.command, visible: selected) { workspace.closeTab(tab.id) }
-                            .opacity(selected ? 1 : 0)
-                            .allowsHitTesting(selected)
-                            .accessibilityHidden(!selected)
+                    if let message = workspace.connectionErrors[profile.id] {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("Couldn't connect to this host").font(.system(size: 12, weight: .semibold))
+                            ScrollView {
+                                Text(message).font(.system(size: 11, design: .monospaced))
+                                    .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                            }.frame(maxHeight: 100)
+                            Text(profile.connectionType == .ssm
+                                 ? "Check your AWS login, region and SSM permissions."
+                                 : "Check your SSH key or agent. For first-time host verification, open Terminal and follow the SSH prompts.")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }.foregroundStyle(.orange).padding(14)
+                            .background(.orange.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
                     }
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
+                VStack(spacing: 1) {
+                    hostTool("Terminal", subtitle: "Open a \(profile.shellLabel) terminal.", systemImage: "terminal") {
+                        workspace.openTerminal()
+                    }
+                    hostTool("Open in Files", subtitle: "Browse and transfer files between this Mac and this host.", systemImage: "folder") {
+                        workspace.openFiles(profile: profile)
+                    }
+                    hostTool("Tmux Sessions", subtitle: workspace.canFindSessions
+                             ? (workspace.browsing ? "Finding sessions…" : "Find running sessions for this connection.")
+                             : "Connect this host to find its running sessions.",
+                             systemImage: "rectangle.stack", enabled: workspace.canFindSessions && !workspace.browsing) {
+                        workspace.browse()
+                    }
+                }
+                Text("Tmux sessions belong to this host's remote user and tmux socket. SSH and SSM may use different users on the same server.")
+                    .font(.system(size: 11)).foregroundStyle(.secondary).lineSpacing(4)
+                Divider()
+                HStack(alignment: .top, spacing: 10) {
+                    Image(systemName: "arrow.left.arrow.right").foregroundStyle(Workbench.accent).padding(.top, 2)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Port Forwarding").font(.system(size: 12, weight: .medium))
+                        Text("Save a rule with a host, then start it whenever you need it. No terminal tab required.")
+                            .font(.system(size: 11)).foregroundStyle(.secondary).lineSpacing(3)
+                        Button("Manage Forwarding Rules") { workspace.openForwardings() }
+                            .buttonStyle(.link).font(.system(size: 11))
+                    }
+                }
+            }.frame(maxWidth: 580, alignment: .leading).padding(36)
+                .frame(maxWidth: .infinity, alignment: .center)
         }
     }
 
-    private func previewArea(_ preview: Preview) -> some View {
+    private func hostTool(_ title: String, subtitle: String, systemImage: String,
+                          enabled: Bool = true, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 14) {
+                Image(systemName: systemImage).font(.system(size: 18))
+                    .foregroundStyle(enabled ? Workbench.accent : .gray).frame(width: 24)
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(title).font(.system(size: 13, weight: .medium))
+                    Text(subtitle).font(.system(size: 11)).foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 4)
+                Image(systemName: "chevron.right").font(.system(size: 10)).foregroundStyle(.tertiary)
+            }.padding(18).frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle()).background(Workbench.raised.opacity(enabled ? 0.8 : 0.35))
+        }.buttonStyle(.plain).disabled(!enabled).opacity(enabled ? 1 : 0.55)
+    }
+
+    private var welcome: some View {
+        VStack(alignment: .leading, spacing: 24) {
+            HStack(spacing: 10) {
+                Image(systemName: "point.3.connected.trianglepath.dotted").font(.system(size: 25))
+                Text("REMOTE, RESUMED.").font(.system(size: 11, weight: .medium, design: .monospaced)).tracking(3)
+            }.foregroundStyle(Workbench.accent)
+            VStack(alignment: .leading, spacing: 12) {
+                Text("Pick up where\nyou left off.").font(.system(size: 44, weight: .medium)).tracking(-1.5)
+                Text("Your hosts, tmux sessions, and terminals.\nOne native workspace.")
+                    .font(.system(size: 15)).foregroundStyle(.secondary).lineSpacing(5)
+            }
+            HStack(spacing: 12) {
+                if let profile = workspace.selectedProfile {
+                    Button { workspace.openTerminal() } label: { Label("Open \(profile.shellLabel)", systemImage: "terminal") }
+                        .buttonStyle(.borderedProminent).foregroundStyle(Workbench.background)
+                    Button("Find Sessions") { workspace.browse() }.buttonStyle(.bordered).disabled(workspace.browsing || !workspace.canFindSessions)
+                } else {
+                    Button(action: addHost) { Label("Add a Host", systemImage: "plus") }
+                        .buttonStyle(.borderedProminent).foregroundStyle(Workbench.background)
+                }
+            }.controlSize(.large)
+            Divider().padding(.vertical, 8)
+            VStack(alignment: .leading, spacing: 13) {
+                shortcut("New terminal tab", keys: "⌘ T")
+                shortcut("Split terminal", keys: "⌘ D")
+                shortcut("Discover tmux sessions", keys: "⌘ R")
+            }
+        }.frame(maxWidth: 440, alignment: .leading).padding(40)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func shortcut(_ label: String, keys: String) -> some View {
+        HStack {
+            Text(label).font(.system(size: 12)).foregroundStyle(.secondary)
+            Spacer()
+            Text(keys).font(.system(size: 11, design: .monospaced)).foregroundStyle(.tertiary)
+        }
+    }
+
+    private func previewArea(_ preview: PanePreview) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(preview.pane.label).font(.headline)
-                    Text(preview.pane.cwd).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                }
+                sectionLabel("PANE PREVIEW")
                 Spacer()
-                Button { workspace.showPreview(preview.pane) } label: { Image(systemName: "arrow.clockwise") }
-                    .help("Refresh preview")
-                    .accessibilityLabel("Refresh preview")
-                Button { workspace.closePreview() } label: { Image(systemName: "xmark") }
-                    .help("Close preview")
-                    .accessibilityLabel("Close preview")
-            }
-            .padding(12)
+                Button {
+                    workspace.attach(preview.session)
+                } label: {
+                    Label("Open Session", systemImage: "arrow.up.right.square")
+                }
+                .foregroundStyle(Workbench.accent)
+                .help("Attach to \(preview.session.name)")
+                Button(action: workspace.refreshPreview) { Image(systemName: "arrow.clockwise") }
+                    .help("Refresh preview").accessibilityLabel("Refresh preview")
+                Button(action: workspace.closePreview) { Image(systemName: "xmark") }
+                    .help("Close preview").accessibilityLabel("Close preview")
+            }.buttonStyle(.plain).padding(14)
+            VStack(alignment: .leading, spacing: 5) {
+                Text(preview.pane.label).font(.system(size: 13, weight: .medium, design: .monospaced))
+                Text(preview.profile.connectionSummary).font(.caption).foregroundStyle(Workbench.accent)
+                Text(preview.pane.cwd).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                Text("PID \(preview.pane.pid) · last 80 lines").font(.caption2).foregroundStyle(.tertiary)
+            }.padding(.horizontal, 14).padding(.bottom, 14)
             Divider()
-            if let content = preview.error ?? preview.output {
+            if let error = preview.error {
+                Text(error).font(.system(size: 11, design: .monospaced)).foregroundStyle(.orange)
+                    .textSelection(.enabled).padding(14)
+            } else if let content = preview.output {
                 ScrollView([.horizontal, .vertical]) {
                     Text(verbatim: content.isEmpty ? "No output" : content)
-                        .font(.system(.callout, design: .monospaced))
-                        .textSelection(.enabled)
-                        .fixedSize(horizontal: true, vertical: true)
-                        .padding(12)
-                }
+                        .font(.system(size: 11, design: .monospaced)).lineSpacing(3)
+                        .textSelection(.enabled).fixedSize(horizontal: true, vertical: true).padding(14)
+                }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             } else {
-                ProgressView().controlSize(.small).padding(12)
+                ProgressView().controlSize(.small).padding(14)
             }
             Spacer(minLength: 0)
+        }.background(Workbench.sidebar)
+    }
+}
+
+private struct HostEditor: View {
+    @Environment(\.dismiss) private var dismiss
+    @State var profile: HostProfile
+    let onSave: (HostProfile) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 20) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Host connection").font(.title2.weight(.semibold))
+                Text("Connect with SSH or AWS Session Manager.").foregroundStyle(.secondary)
+            }
+            Form {
+                TextField("Display name", text: $profile.name, prompt: Text("Development"))
+                Picker("Connection", selection: $profile.connectionType) {
+                    ForEach(HostProfile.ConnectionType.allCases, id: \.self) { kind in
+                        Text(kind == .ssm ? "AWS SSM" : "SSH").tag(kind)
+                    }
+                }
+                if profile.connectionType == .ssm {
+                    TextField("Instance ID", text: $profile.destination, prompt: Text("i-0123456789abcdef0"))
+                    TextField("AWS Region", text: $profile.awsRegion, prompt: Text("Use AWS configuration"))
+                    TextField("AWS profile", text: $profile.awsProfile, prompt: Text("Default credential chain"))
+                } else {
+                    TextField("SSH destination", text: $profile.destination, prompt: Text("devbox or user@host"))
+                    HStack {
+                        TextField("Identity file", text: Binding(
+                            get: { profile.identityFile ?? "" },
+                            set: { profile.identityFile = $0.isEmpty ? nil : $0 }
+                        ), prompt: Text("Optional private key path"))
+                        Button("Choose…", action: chooseIdentityFile)
+                    }
+                }
+                Picker("tmux socket", selection: $profile.socketKind) {
+                    ForEach(HostProfile.SocketKind.allCases, id: \.self) { kind in Text(kind.rawValue).tag(kind) }
+                }
+                if profile.socketKind != .standard {
+                    TextField(profile.socketKind == .name ? "Socket name" : "Socket path", text: $profile.socket)
+                }
+            }.formStyle(.grouped)
+            Text(profile.connectionType == .ssm
+                 ? "Connects directly using the AWS SDK. No AWS CLI or Session Manager plugin required. Uses your AWS profile and existing credentials. Requires an online managed Linux or macOS node. SSM Run As settings select the OS user. File browsing and transfer require python3 and openssh-sftp-server on the node; no SSH listener or key is needed."
+                 : "Choose a private key file, or use the keys in ~/.ssh/config. Jump hosts, ports, and host verification follow OpenSSH. To accept a host key, open an SSH tab first.")
+                .font(.caption).foregroundStyle(.secondary)
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Save Host") { onSave(profile); dismiss() }
+                    .keyboardShortcut(.defaultAction).buttonStyle(.borderedProminent)
+                    .disabled(!profile.isValid)
+            }
+        }.padding(24).frame(width: 500).preferredColorScheme(.dark)
+    }
+
+    private func chooseIdentityFile() {
+        let panel = NSOpenPanel()
+        panel.title = "Choose SSH private key"
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.showsHiddenFiles = true
+        panel.begin { response in
+            if response == .OK, let url = panel.url { profile.identityFile = url.path }
         }
-        .background(.regularMaterial)
     }
 }
