@@ -40,6 +40,7 @@ jobs:
           codesign --verify --deep --strict "$app"
           "$app/Contents/MacOS/rmux" --version
           "$app/Contents/MacOS/RMuxApp" --renderer-check
+          "$app/Contents/MacOS/RMuxApp" --selection-copy-check
       - uses: actions/upload-artifact@v4
         with:
           name: RMux-macOS-${{ runner.arch }}

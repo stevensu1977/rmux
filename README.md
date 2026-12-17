@@ -2,6 +2,8 @@
 
 **English** | [简体中文](README.zh.md)
 
+[Changelog](CHANGELOG.md)
+
 A native macOS workspace for SSH, AWS SSM, terminal splits, tmux sessions, file transfers, and port forwarding. Built with SwiftUI/AppKit and libghostty, with a Rust connection engine and CLI. The CLI also runs on Linux.
 
 ## Highlights
@@ -118,6 +120,8 @@ Hosts support the default tmux socket, a socket name (`-L`), or a socket path (`
 Use the toolbar to split horizontally or vertically, up to four terminals per tab. Drag dividers to resize panes. A new split uses the tab's original host and connection type, even if another host is selected in the sidebar.
 
 When a terminal command exits, its output remains visible for diagnosing connection errors. Press any key or use `⌘W` to close that pane.
+
+Text selection and copying use Ghostty's native behavior: drag to select text, double-click to select a word, or triple-click to select a line. Releasing the mouse copies the selection to the macOS clipboard automatically. `⌘C` also copies the current selection, and `⌘V` pastes. In applications that capture the mouse, such as tmux or Vim, hold `⇧` while selecting to use terminal selection. Remote OSC 52 clipboard access is disabled.
 
 #### Files
 
@@ -255,6 +259,7 @@ cargo fmt --all --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 bash macos/test.sh  # GUI host, tmux collapse, icons, split, Files, and forwarding state checks.
+macos/.build/RMux.app/Contents/MacOS/RMuxApp --selection-copy-check  # Native clipboard checks; build the app first.
 ```
 
 Future work includes structured events and notifications for agents launched by RMux.

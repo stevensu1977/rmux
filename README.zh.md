@@ -2,6 +2,8 @@
 
 [English](README.md) | **简体中文**
 
+[更新日志](CHANGELOG.md)
+
 RMux 是一个原生 macOS 远程工作区，集成 SSH、AWS SSM、终端分屏、tmux 会话、文件传输与端口转发。macOS 应用使用 SwiftUI/AppKit 和 libghostty，底层连接与 CLI 使用 Rust；Linux 和 macOS 均可通过 CLI 查看并接回已有的 tmux 会话。
 
 ## 功能概览
@@ -85,6 +87,8 @@ Developer ID 签名和 Apple 公证是两个步骤；此构建命令不会提交
 主机配置支持默认 tmux socket、socket 名称（`-L`）和 socket 路径（`-S`），会话查询、预览和 attach 会使用同一份配置。关闭终端会断开对应客户端，tmux 会话仍在远端运行。打开的终端不会随主机配置删除而关闭；重启应用后需重新打开终端。
 
 终端命令退出后会保留输出，方便查看连接错误。按任意键或使用 `⌘W` 关闭该 pane。
+
+终端选区与复制使用 Ghostty 原生行为：拖动选中文字、双击选词、三击选行，松开鼠标后自动复制到 macOS 剪贴板。也可以使用 `⌘C` 复制当前选区、`⌘V` 粘贴。tmux、Vim 等应用接管鼠标时，可按住 `⇧` 进行终端文字选择。远端 OSC 52 剪贴板访问已禁用。
 
 | 快捷键 | 操作 |
 | --- | --- |
@@ -189,6 +193,7 @@ cargo fmt --all --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 bash macos/test.sh  # macOS GUI 主机、tmux 折叠、图标、分屏、Files 与转发状态检查
+macos/.build/RMux.app/Contents/MacOS/RMuxApp --selection-copy-check  # 原生剪贴板检查，需先构建应用
 ```
 
 后续开发方向包括 RMux 启动的 Agent 的结构化事件和通知。

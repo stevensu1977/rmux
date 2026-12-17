@@ -5,6 +5,11 @@ import SwiftUI
 @MainActor
 enum RMuxMain {
     static func main() {
+        if CommandLine.arguments.dropFirst().first == "--selection-copy-check" {
+            guard TerminalSurface.checkSelectionCopy() else { exit(1) }
+            print("Native Ghostty clipboard checks passed: Unicode, word and line selection, drag release, Shift selection, mouse reporting, explicit copy, and OSC 52 isolation.")
+            return
+        }
         if CommandLine.arguments.dropFirst().first == "--files-check" {
             let output = CommandLine.arguments.dropFirst(2).first ?? "/tmp/rmux-files-check.png"
             exit(FileBrowserView.checkRenderer(output: output) ? 0 : 1)
@@ -99,6 +104,9 @@ private struct WorkspaceView: View {
     @StateObject private var workspace: Workspace
     @State private var editingProfile: HostProfile?
     @State private var windowWidth: CGFloat = 1280
+    @State private var sidebarWidth: CGFloat = 280
+    @State private var titlebarLeading: CGFloat = 80
+    @State private var tabBarFrame: CGRect = .zero
 
     init() {
         _workspace = StateObject(wrappedValue: CommandLine.arguments.contains("--ui-check")
@@ -108,6 +116,13 @@ private struct WorkspaceView: View {
     var body: some View {
         HSplitView {
             sidebar.frame(minWidth: 250, idealWidth: 280, maxWidth: 360)
+                .background {
+                    GeometryReader { geometry in
+                        Color.clear
+                            .onAppear { sidebarWidth = geometry.size.width }
+                            .onChange(of: geometry.size.width) { _, width in sidebarWidth = width }
+                    }
+                }
             terminalArea.frame(minWidth: 420, maxWidth: .infinity, maxHeight: .infinity)
         }
         .background(Workbench.background)
@@ -214,6 +229,20 @@ private struct WorkspaceView: View {
             }
             return rendered >= 6
         }
+        func tabsAlignWithWorkspace() -> Bool {
+            let aligned = abs(tabBarFrame.minX - sidebarWidth - 12) <= 2
+                && tabBarFrame.width >= 180 && tabBarFrame.maxX <= windowWidth - 150
+            if !aligned {
+                FileHandle.standardError.write(Data(
+                    "Titlebar alignment failed: sidebar \(sidebarWidth), tabs \(tabBarFrame), window \(windowWidth).\n".utf8))
+            }
+            return aligned
+        }
+        func sidebarSplit(in view: NSView) -> NSSplitView? {
+            if let split = view as? NSSplitView, split.isVertical, split.arrangedSubviews.count == 2,
+               (250...360).contains(split.arrangedSubviews[0].frame.width) { return split }
+            return view.subviews.lazy.compactMap { sidebarSplit(in: $0) }.first
+        }
         guard capture(output) else { exit(1) }
         workspace.openForwardings()
         try? await Task.sleep(for: .milliseconds(400))
@@ -270,15 +299,27 @@ private struct WorkspaceView: View {
         workspace.openTerminal(title: "Game workspace")
         try? await Task.sleep(for: .milliseconds(600))
         guard workspace.selectedTab?.title == "Game workspace",
+              tabsAlignWithWorkspace(),
               capture((output as NSString).deletingPathExtension + "-terminal-tab.png") else { exit(1) }
         for title in ["Studio", "API development", "A long running development workspace", "Tools"] {
             workspace.openTerminal(title: title)
         }
         try? await Task.sleep(for: .milliseconds(600))
-        guard capture((output as NSString).deletingPathExtension + "-terminal-tabs.png") else { exit(1) }
+        guard tabsAlignWithWorkspace(),
+              capture((output as NSString).deletingPathExtension + "-terminal-tabs.png") else { exit(1) }
+        guard let content = window.contentView, let split = sidebarSplit(in: content) else { exit(1) }
+        split.setPosition(350, ofDividerAt: 0)
+        try? await Task.sleep(for: .milliseconds(500))
+        guard sidebarWidth >= 348, tabsAlignWithWorkspace(),
+              capture((output as NSString).deletingPathExtension + "-terminal-tabs-sidebar-wide.png") else { exit(1) }
         window.setContentSize(NSSize(width: 940, height: 640))
         try? await Task.sleep(for: .milliseconds(500))
-        guard capture((output as NSString).deletingPathExtension + "-terminal-tabs-compact.png") else { exit(1) }
+        guard tabsAlignWithWorkspace(),
+              capture((output as NSString).deletingPathExtension + "-terminal-tabs-compact.png") else { exit(1) }
+        split.setPosition(350, ofDividerAt: 0)
+        try? await Task.sleep(for: .milliseconds(500))
+        guard sidebarWidth >= 348, tabsAlignWithWorkspace(),
+              capture((output as NSString).deletingPathExtension + "-terminal-tabs-compact-sidebar-wide.png") else { exit(1) }
         workspace.selectTab(workspace.tabs[0].id)
         try? await Task.sleep(for: .milliseconds(400))
         guard workspace.selectedTab?.title == "Game workspace",
@@ -295,7 +336,9 @@ private struct WorkspaceView: View {
     @ToolbarContentBuilder
     private var toolbar: some ToolbarContent {
         brandItem.withoutToolbarGlass()
-        contextItem.withoutToolbarGlass()
+        if workspace.tabs.isEmpty {
+            contextItem.withoutToolbarGlass()
+        }
         actionItems.withoutToolbarGlass()
     }
 
@@ -325,40 +368,45 @@ private struct WorkspaceView: View {
 
     private var brandItem: some ToolbarContent {
         ToolbarItem(placement: .navigation) {
-            HStack(spacing: 7) {
-                Image(systemName: "terminal.fill").font(.system(size: 14)).foregroundStyle(Workbench.accent)
-                Text("RMux").font(.system(size: 13, weight: .semibold))
+            HStack(spacing: 12) {
+                HStack(spacing: 7) {
+                    Image(systemName: "terminal.fill").font(.system(size: 14)).foregroundStyle(Workbench.accent)
+                    Text("RMux").font(.system(size: 13, weight: .semibold))
+                }
+                .padding(.horizontal, 6).frame(height: 28)
+                .frame(width: max(90, sidebarWidth - titlebarLeading), alignment: .leading)
+                if !workspace.tabs.isEmpty {
+                    tabBar
+                        .frame(width: min(620, max(180, windowWidth - sidebarWidth - 280),
+                                          CGFloat(workspace.tabs.count) * 195 + 30), height: 28)
+                        .clipped()
+                        .background(WindowFrameReader { tabBarFrame = $0 })
+                }
             }
-            .padding(.horizontal, 6).frame(height: 28).fixedSize()
+            .fixedSize()
+            .background(WindowFrameReader { titlebarLeading = $0.minX })
         }
     }
 
     private var contextItem: some ToolbarContent {
-        ToolbarItem(placement: workspace.tabs.isEmpty ? .principal : .navigation) {
-            if !workspace.tabs.isEmpty {
-                tabBar
-                    .frame(width: min(620, max(180, windowWidth - 510), CGFloat(workspace.tabs.count) * 195 + 30),
-                           height: 28)
-                    .clipped()
-            } else {
-                Group {
-                    if workspace.showingForwardings {
-                        Text("Port Forwarding")
-                    } else if workspace.showingFiles {
-                        Text("Files")
-                    } else if let preview = workspace.preview {
-                        Text("\(preview.session.name)  /  \(preview.profile.connectionSummary)")
-                    } else if let profile = workspace.selectedProfile {
-                        Text("\(profile.displayName)  /  \(profile.shellLabel)")
-                    } else {
-                        Text("Remote workspace")
-                    }
+        ToolbarItem(placement: .principal) {
+            Group {
+                if workspace.showingForwardings {
+                    Text("Port Forwarding")
+                } else if workspace.showingFiles {
+                    Text("Files")
+                } else if let preview = workspace.preview {
+                    Text("\(preview.session.name)  /  \(preview.profile.connectionSummary)")
+                } else if let profile = workspace.selectedProfile {
+                    Text("\(profile.displayName)  /  \(profile.shellLabel)")
+                } else {
+                    Text("Remote workspace")
                 }
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(.secondary)
-                .lineLimit(1).truncationMode(.middle)
-                .padding(.horizontal, 12).frame(maxWidth: 420).frame(height: 28)
             }
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(.secondary)
+            .lineLimit(1).truncationMode(.middle)
+            .padding(.horizontal, 12).frame(maxWidth: 420).frame(height: 28)
         }
     }
 
@@ -744,7 +792,7 @@ private struct WorkspaceView: View {
                     }.padding(.horizontal, 1)
                 }
                 .frame(height: 28).clipped()
-                .task(id: TabScrollPosition(tab: workspace.activeTab, width: windowWidth, count: workspace.tabs.count)) {
+                .task(id: TabScrollPosition(tab: workspace.activeTab, width: tabBarFrame.width, count: workspace.tabs.count)) {
                     await Task.yield()
                     guard !Task.isCancelled, let id = workspace.activeTab else { return }
                     scroll.scrollTo(id, anchor: .trailing)
@@ -946,6 +994,46 @@ private struct WorkspaceView: View {
             }
             Spacer(minLength: 0)
         }.background(Workbench.sidebar)
+    }
+}
+
+/// Toolbar and split content use separate view hierarchies; compare their frames
+/// in window coordinates so the tabs track the actual sidebar divider.
+private struct WindowFrameReader: NSViewRepresentable {
+    let onChange: (CGRect) -> Void
+
+    func makeNSView(context: Context) -> FrameView { FrameView(onChange: onChange) }
+    func updateNSView(_ view: FrameView, context: Context) {
+        view.onChange = onChange
+        // A toolbar ancestor can move without changing this view's local frame.
+        DispatchQueue.main.async { [weak view] in view?.reportFrame() }
+    }
+
+    final class FrameView: NSView {
+        var onChange: (CGRect) -> Void
+        private var lastFrame: CGRect?
+
+        init(onChange: @escaping (CGRect) -> Void) {
+            self.onChange = onChange
+            super.init(frame: .zero)
+        }
+        required init?(coder: NSCoder) { nil }
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+        override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); reportFrame() }
+        override func layout() { super.layout(); reportFrame() }
+        override func setFrameOrigin(_ point: NSPoint) { super.setFrameOrigin(point); reportFrame() }
+        override func setFrameSize(_ size: NSSize) { super.setFrameSize(size); reportFrame() }
+
+        func reportFrame() {
+            guard window != nil else { return }
+            let frame = convert(bounds, to: nil)
+            guard frame != lastFrame else { return }
+            lastFrame = frame
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.window != nil, self.lastFrame == frame else { return }
+                self.onChange(frame)
+            }
+        }
     }
 }
 

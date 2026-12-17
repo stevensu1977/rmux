@@ -38,7 +38,17 @@ final class GhosttyRuntime {
         }
         callbacks.read_clipboard_cb = { _, _, _ in false }
         callbacks.confirm_read_clipboard_cb = { _, _, _, _ in }
-        callbacks.write_clipboard_cb = { _, _, _, _, _ in }
+        callbacks.write_clipboard_cb = { userdata, clipboard, contents, count, confirm in
+            guard let userdata, clipboard == GHOSTTY_CLIPBOARD_STANDARD,
+                  !confirm, let contents else { return }
+            let view = Unmanaged<TerminalSurface>.fromOpaque(userdata).takeUnretainedValue()
+            for item in UnsafeBufferPointer(start: contents, count: Int(count)) {
+                guard let mime = item.mime, String(cString: mime) == "text/plain",
+                      let data = item.data else { continue }
+                view.writeClipboard(String(cString: data))
+                return
+            }
+        }
         callbacks.close_surface_cb = { userdata, _ in
             guard let userdata else { return }
             let view = Unmanaged<TerminalSurface>.fromOpaque(userdata).takeUnretainedValue()
@@ -63,10 +73,13 @@ final class TerminalSurface: NSView, NSTextInputClient {
     private var interpretedText: String?
     private var interpreting = false
     private var didCommand = false
+    private let clipboard: NSPasteboard
 
-    init(command: String, onClose: @escaping () -> Void, onFocus: @escaping () -> Void = {},
+    init(command: String, clipboard: NSPasteboard = .general,
+         onClose: @escaping () -> Void, onFocus: @escaping () -> Void = {},
          onExit: @escaping () -> Void = {}) {
         self.command = command
+        self.clipboard = clipboard
         self.onClose = onClose
         self.onFocus = onFocus
         self.onExit = onExit
@@ -213,16 +226,30 @@ final class TerminalSurface: NSView, NSTextInputClient {
 
     @objc func copy(_ sender: Any?) {
         guard let surface else { return }
+        let action = "copy_to_clipboard"
+        action.withCString { _ = ghostty_surface_binding_action(surface, $0, UInt(action.utf8.count)) }
+    }
+
+    private func selectedText() -> String? {
+        guard let surface else { return nil }
         var selection = ghostty_text_s()
-        guard ghostty_surface_read_selection(surface, &selection) else { return }
+        guard ghostty_surface_read_selection(surface, &selection) else { return nil }
         defer { ghostty_surface_free_text(surface, &selection) }
-        let text = String(decoding: UnsafeRawBufferPointer(start: selection.text, count: Int(selection.text_len)), as: UTF8.self)
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
+        guard selection.text_len > 0 else { return nil }
+        return String(decoding: UnsafeRawBufferPointer(start: selection.text, count: Int(selection.text_len)), as: UTF8.self)
+    }
+
+    fileprivate func writeClipboard(_ text: String) {
+        if !Thread.isMainThread {
+            DispatchQueue.main.async { [weak self] in self?.writeClipboard(text) }
+            return
+        }
+        clipboard.clearContents()
+        clipboard.setString(text, forType: .string)
     }
 
     @objc func paste(_ sender: Any?) {
-        if let text = NSPasteboard.general.string(forType: .string) { sendText(text) }
+        if let text = clipboard.string(forType: .string) { sendText(text) }
     }
 
     private func sendKey(_ event: NSEvent, action: ghostty_input_action_e, text: String? = nil) {
@@ -337,6 +364,130 @@ final class TerminalSurface: NSView, NSTextInputClient {
         guard ghostty_surface_read_text(surface, viewport, &text) else { return nil }
         defer { ghostty_surface_free_text(surface, &text) }
         return String(decoding: UnsafeRawBufferPointer(start: text.text, count: Int(text.text_len)), as: UTF8.self)
+    }
+
+    static func checkSelectionCopy() -> Bool {
+        _ = NSApplication.shared.setActivationPolicy(.accessory)
+        let clipboard = NSPasteboard.withUniqueName()
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 640, height: 400),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        let terminal = TerminalSurface(
+            command: "/bin/sh -c 'printf \"\\033[2J\\033[3J\\033[Halpha beta\\n中文复制🙂\\nlast line\\n\"; stty raw -echo; exec /bin/cat'",
+            clipboard: clipboard, onClose: {})
+        terminal.setVisible(true)
+        window.contentView = terminal
+        window.orderFront(nil)
+        defer {
+            terminal.close()
+            window.orderOut(nil)
+            clipboard.releaseGlobally()
+        }
+        func waitUntil(_ predicate: () -> Bool) -> Bool {
+            let deadline = Date().addingTimeInterval(5)
+            while Date() < deadline {
+                if predicate() { return true }
+                RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+            }
+            return false
+        }
+        func require(_ condition: Bool, _ message: String) -> Bool {
+            if !condition {
+                FileHandle.standardError.write(Data("Selection copy check failed: \(message)\n".utf8))
+            }
+            return condition
+        }
+        guard waitUntil({ terminal.viewportText()?.contains("中文复制🙂") == true }),
+              let surface = terminal.surface else {
+            return require(false, "local fixture output")
+        }
+        let size = ghostty_surface_size(surface)
+        let scale = window.backingScaleFactor
+        let wordPoint = NSPoint(x: 12 + Double(size.cell_width_px) / scale * 1.5,
+                                y: 10 + Double(size.cell_height_px) / scale * 0.5)
+        func event(_ type: NSEvent.EventType, clicks: Int, point: NSPoint? = nil,
+                   flags: NSEvent.ModifierFlags = []) -> NSEvent {
+            NSEvent.mouseEvent(with: type, location: terminal.convert(point ?? wordPoint, to: nil),
+                               modifierFlags: flags, timestamp: ProcessInfo.processInfo.systemUptime,
+                               windowNumber: window.windowNumber, context: nil,
+                               eventNumber: 0, clickCount: clicks, pressure: 1)!
+        }
+        func click(_ count: Int, flags: NSEvent.ModifierFlags = []) {
+            terminal.mouseDown(with: event(.leftMouseDown, clicks: count, flags: flags))
+            terminal.mouseUp(with: event(.leftMouseUp, clicks: count, flags: flags))
+        }
+        func pauseClicks() {
+            let deadline = Date().addingTimeInterval(NSEvent.doubleClickInterval + 0.05)
+            while Date() < deadline { RunLoop.current.run(until: Date().addingTimeInterval(0.02)) }
+        }
+        func action(_ value: String) -> Bool {
+            value.withCString { ghostty_surface_binding_action(surface, $0, UInt(value.utf8.count)) }
+        }
+        func selectAll() -> String? {
+            guard action("select_all") else { return nil }
+            return terminal.selectedText()
+        }
+        func resetClipboard() { clipboard.clearContents(); clipboard.setString("unchanged", forType: .string) }
+        func contents() -> String? { clipboard.string(forType: .string) }
+
+        guard let original = selectAll(),
+              require(contents()?.contains("中文复制🙂") == true && contents()?.contains("alpha beta\n") == true,
+                      "native Unicode multiline selection copies through the runtime callback") else { return false }
+        resetClipboard()
+        terminal.copy(nil)
+        guard require(contents()?.trimmingCharacters(in: .whitespacesAndNewlines)
+                        == original.trimmingCharacters(in: .whitespacesAndNewlines),
+                      "explicit copy uses Ghostty's native copy action") else { return false }
+
+        // A standalone click clears the selection without replacing the clipboard.
+        pauseClicks()
+        resetClipboard()
+        click(1)
+        guard require(contents() == "unchanged", "a single click must not copy") else { return false }
+        click(2)
+        guard require(terminal.selectedText() == "alpha" && contents() == "alpha",
+                      "native double-click selects and copies a word (selected: \(terminal.selectedText() ?? "<none>"))") else { return false }
+        resetClipboard()
+        click(3)
+        guard require(contents()?.contains("alpha beta") == true && terminal.selectedText()?.contains("alpha beta") == true,
+                      "native triple-click selects and copies a line") else { return false }
+
+        pauseClicks()
+        resetClipboard()
+        let endPoint = NSPoint(x: 120, y: wordPoint.y + Double(size.cell_height_px) / scale)
+        terminal.mouseDown(with: event(.leftMouseDown, clicks: 1))
+        terminal.mouseDragged(with: event(.leftMouseDragged, clicks: 1, point: endPoint))
+        guard require(contents() == "unchanged", "dragging must not copy until mouse release") else { return false }
+        terminal.mouseUp(with: event(.leftMouseUp, clicks: 1, point: endPoint))
+        guard require(contents()?.contains("\n") == true && contents()?.contains("中文") == true,
+                      "releasing a drag copies a multiline Unicode range") else { return false }
+
+        guard action("csi:?1000h") else { return false }
+        guard waitUntil({ ghostty_surface_mouse_captured(surface) }) else {
+            return require(false, "enable application mouse reporting")
+        }
+        resetClipboard()
+        click(1)
+        click(2)
+        guard require(contents() == "unchanged", "application mouse reporting must not copy") else { return false }
+
+        pauseClicks()
+        click(1, flags: .shift)
+        click(2, flags: .shift)
+        guard require(contents() == "alpha", "Shift bypasses application mouse reporting for local selection") else { return false }
+        guard action("csi:?1000l") else { return false }
+        guard waitUntil({ !ghostty_surface_mouse_captured(surface) }) else { return false }
+
+        // Remote OSC 52 requests must not gain clipboard access when local
+        // copy-on-select is connected to the runtime callback.
+        resetClipboard()
+        guard action("text:\\x1b]52;c;cmVtb3RlIGNvcHk=\\x07clipboard-check-done") else { return false }
+        guard waitUntil({ terminal.viewportText()?.contains("clipboard-check-done") == true }),
+              require(contents() == "unchanged", "remote OSC 52 writes remain disabled") else { return false }
+        pauseClicks()
+        click(1)
+        resetClipboard()
+        terminal.copy(nil)
+        return require(contents() == "unchanged", "copy without a selection preserves clipboard contents")
     }
 
     static func checkRenderer(command: String) -> Bool {
