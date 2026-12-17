@@ -142,6 +142,7 @@ final class Workspace: ObservableObject {
     @Published var search = ""
     @Published private(set) var showingFiles = false
     @Published private(set) var expandedHostID: UUID?
+    @Published private(set) var collapsedSessionHostIDs: Set<UUID> = []
     @Published private(set) var showingForwardings = false
     @Published private(set) var showingHost = false
     @Published private(set) var connectedProfiles: [UUID: HostProfile] = [:]
@@ -191,6 +192,18 @@ final class Workspace: ObservableObject {
     func toggleHostExpansion(_ id: UUID) {
         if expandedHostID == id { expandedHostID = nil }
         else { openHost(id); expandedHostID = id }
+    }
+
+    var sessionsExpanded: Bool {
+        guard let selectedHostID else { return false }
+        return !collapsedSessionHostIDs.contains(selectedHostID)
+    }
+
+    func toggleSessionsExpansion() {
+        guard let selectedHostID else { return }
+        if !collapsedSessionHostIDs.insert(selectedHostID).inserted {
+            collapsedSessionHostIDs.remove(selectedHostID)
+        }
     }
 
     func connectHost() {
@@ -308,6 +321,7 @@ final class Workspace: ObservableObject {
     func removeProfile(_ id: UUID) {
         disconnectHost(id)
         if expandedHostID == id { expandedHostID = nil }
+        collapsedSessionHostIDs.remove(id)
         profiles.removeAll { $0.id == id }
         persistProfiles()
         if selectedHostID == id { selectHost(profiles.first?.id) }

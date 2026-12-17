@@ -10,6 +10,49 @@ struct Session: Decodable, Identifiable {
         case id, name, windows
         case attachedClients = "attached_clients"
     }
+
+    var focusedWindow: Window? {
+        windows.first { $0.active && !$0.panes.isEmpty } ?? windows.first { !$0.panes.isEmpty }
+    }
+
+    var focusedPane: Pane? {
+        focusedWindow?.panes.first(where: \.active) ?? focusedWindow?.panes.first
+    }
+
+    var paneCount: Int { windows.reduce(0) { $0 + $1.panes.count } }
+
+    var program: SessionProgram {
+        SessionProgram(command: focusedPane?.command ?? "", windowName: focusedWindow?.name ?? "")
+    }
+}
+
+enum SessionProgram: Equatable {
+    case claude, codex, node
+    case other(String)
+
+    init(command: String, windowName: String) {
+        let executable = (command.trimmingCharacters(in: .whitespacesAndNewlines) as NSString).lastPathComponent
+        let name = executable.lowercased()
+        if name == "claude" { self = .claude; return }
+        if name == "codex" { self = .codex; return }
+        // Node and shells can host an assistant. Use the tmux window name as a
+        // display hint only; attaching and previewing always use the real IDs.
+        if ["", "node", "nodejs", "bun", "deno", "sh", "bash", "zsh", "fish"].contains(name) {
+            let words = windowName.lowercased().split { !$0.isLetter && !$0.isNumber }
+            if words.contains("claude") { self = .claude; return }
+            if words.contains("codex") { self = .codex; return }
+        }
+        self = ["node", "nodejs"].contains(name) ? .node : .other(executable)
+    }
+
+    var label: String {
+        switch self {
+        case .claude: return "Claude"
+        case .codex: return "Codex"
+        case .node: return "Node"
+        case .other(let command): return command.isEmpty ? "Terminal" : command
+        }
+    }
 }
 
 struct Window: Decodable, Identifiable {

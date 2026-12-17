@@ -94,6 +94,39 @@ struct WorkspaceChecks {
         precondition(sessions[0].attachedClients == 2)
         precondition(sessions[0].windows[0].id == "@3")
         precondition(sessions[0].windows[0].panes[0].cwd == "/home/雪")
+        precondition(sessions[0].program == .claude && sessions[0].focusedPane?.id == "%4")
+        precondition(SessionProgram(command: "node", windowName: "claude") == .claude,
+                     "An assistant hosted by Node can use its tmux window name as an icon hint.")
+        precondition(SessionProgram(command: "nodejs", windowName: "Codex") == .codex)
+        precondition(SessionProgram(command: "/usr/local/bin/codex", windowName: "claude") == .codex,
+                     "A known executable takes priority over a stale window name.")
+        precondition(SessionProgram(command: "node", windowName: "game") == .node)
+        precondition(SessionProgram(command: "node", windowName: "codexhelper") == .node,
+                     "Do not match program names inside unrelated words.")
+        precondition(SessionProgram(command: "python3", windowName: "claude") == .other("python3"))
+        let mixedSession = Session(id: "$7", name: "mixed", attachedClients: 0, windows: [
+            Window(id: "@0", index: 0, name: "claude", active: false, panes: [
+                Pane(id: "%0", index: 0, active: true, command: "claude", cwd: "/work/one", pid: 1)
+            ]),
+            Window(id: "@1", index: 1, name: "codex", active: true, panes: [
+                Pane(id: "%1", index: 0, active: false, command: "zsh", cwd: "/work/two", pid: 2),
+                Pane(id: "%2", index: 1, active: true, command: "codex", cwd: "/work/two", pid: 3)
+            ])
+        ])
+        precondition(mixedSession.focusedPane?.id == "%2" && mixedSession.program == .codex,
+                     "A flat session row previews the active pane in the active window.")
+        precondition(mixedSession.paneCount == 3)
+        let emptySession = Session(id: "$8", name: "empty", attachedClients: 0, windows: [])
+        precondition(emptySession.focusedPane == nil && emptySession.paneCount == 0
+                     && emptySession.program.label == "Terminal")
+        let fallbackSession = Session(id: "$9", name: "fallback", attachedClients: 0, windows: [
+            Window(id: "@2", index: 0, name: "empty", active: true, panes: []),
+            Window(id: "@3", index: 1, name: "work", active: false, panes: [
+                Pane(id: "%3", index: 0, active: false, command: "zsh", cwd: "/work", pid: 4)
+            ])
+        ])
+        precondition(fallbackSession.focusedPane?.id == "%3",
+                     "Keep a preview target available when tmux returns a partial window snapshot.")
         workspace.saveProfile(first)
         let previewPane = sessions[0].windows[0].panes[0]
         workspace.showPreview(previewPane, session: sessions[0])
@@ -324,6 +357,23 @@ struct WorkspaceChecks {
         precondition(connected.expandedHostID == ssm.id, "Selecting another host expands its own contents.")
         connected.openHost(first.id)
 
+        precondition(connected.sessionsExpanded)
+        connected.toggleSessionsExpansion()
+        precondition(!connected.sessionsExpanded && connected.sessions.count == 1 && connected.canFindSessions,
+                     "Collapsing the tmux section preserves its connection and sessions.")
+        connected.search = ""
+        connected.browse()
+        try await waitUntil { !connected.browsing }
+        precondition(!connected.sessionsExpanded,
+                     "Refreshing sessions must not reopen a collapsed tmux section.")
+        connected.openHost(ssm.id)
+        precondition(connected.sessionsExpanded, "Each host has its own tmux section expansion state.")
+        connected.openHost(first.id)
+        precondition(!connected.sessionsExpanded && connected.sessions.count == 1,
+                     "Switching hosts restores the collapsed section and its session snapshot.")
+        connected.toggleSessionsExpansion()
+        precondition(connected.sessionsExpanded)
+
         tmuxAvailable = false
         connected.browse()
         try await waitUntil { connected.error != nil }
@@ -395,6 +445,6 @@ struct WorkspaceChecks {
         {"event":"connection_error","local_port":8080,"active":0,"message":"Connection refused"}
         """#.utf8))
         precondition(event.message == "Connection refused" && event.localPort == 8080)
-        print("Workspace checks passed: host contexts, independent connections, tmux isolation, splits, files and forwarding lifecycle.")
+        print("Workspace checks passed: host contexts, tmux collapse and active-pane icons, independent connections, splits, files and forwarding lifecycle.")
     }
 }
