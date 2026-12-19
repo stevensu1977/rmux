@@ -166,7 +166,13 @@ final class TerminalGroup: NSSplitView, NSSplitViewDelegate {
         group.update(tab: tab, visible: false, onFocus: { _ in }, onClose: { _ in })
         guard window.firstResponder !== original, group.panes[firstID]?.terminal === original else { return false }
         update()
-        return waitForOutput() && group.panes[firstID]?.terminal === original
+        guard waitForOutput(), group.panes[firstID]?.terminal === original else { return false }
+        tab.restartPanes()
+        update()
+        guard group.panes[firstID] == nil, original.viewportText() == nil,
+              let replacement = group.panes[tab.activePane]?.terminal,
+              replacement !== original, waitForOutput() else { return false }
+        return group.panes.count == 1 && window.firstResponder === replacement
     }
 
     func splitView(_ splitView: NSSplitView, constrainMinCoordinate proposedMinimumPosition: CGFloat,

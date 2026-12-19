@@ -206,6 +206,8 @@ private struct WorkspaceView: View {
     private func checkWindow(output: String) async {
         try? await Task.sleep(for: .seconds(1))
         guard let window = NSApplication.shared.windows.first(where: { $0.isVisible }) else { exit(1) }
+        NSApp.activate()
+        window.makeKeyAndOrderFront(nil)
         func capture(_ path: String) -> Bool {
             guard let frame = window.contentView?.superview else { return false }
             frame.layoutSubtreeIfNeeded()
@@ -242,6 +244,97 @@ private struct WorkspaceView: View {
             if let split = view as? NSSplitView, split.isVertical, split.arrangedSubviews.count == 2,
                (250...360).contains(split.arrangedSubviews[0].frame.width) { return split }
             return view.subviews.lazy.compactMap { sidebarSplit(in: $0) }.first
+        }
+        func tabContext(_ id: UUID) -> TerminalTabItem.ItemView? {
+            func find(in view: NSView) -> TerminalTabItem.ItemView? {
+                if let context = view as? TerminalTabItem.ItemView,
+                   context.identifier?.rawValue == "terminal-tab-context-\(id.uuidString)" { return context }
+                return view.subviews.lazy.compactMap { find(in: $0) }.first
+            }
+            guard let root = window.contentView?.superview else { return nil }
+            return find(in: root)
+        }
+        func clickTab(_ id: UUID, close: Bool = false, secondary: Bool = false, control: Bool = false) -> Bool {
+            guard let view = tabContext(id), view.bounds.width > 0 else { return false }
+            let point = view.convert(NSPoint(x: close ? view.bounds.width - 13 : 60,
+                                             y: view.bounds.midY), to: nil)
+            for type: NSEvent.EventType in secondary ? [.rightMouseDown, .rightMouseUp] : [.leftMouseDown, .leftMouseUp] {
+                guard let event = NSEvent.mouseEvent(
+                    with: type, location: point, modifierFlags: control ? [.control] : [],
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                    context: nil, eventNumber: 0, clickCount: 1, pressure: 1) else { return false }
+                NSApp.postEvent(event, atStart: false)
+            }
+            return true
+        }
+        func useTabMenu(_ id: UUID, action: String, control: Bool = false,
+                        completed: () -> Bool) async -> Bool {
+            // SwiftUI moves hosted tab controls after selection/insertion.
+            // Send events only once those controls reach their current frames.
+            try? await Task.sleep(for: .milliseconds(300))
+            guard let view = tabContext(id) else {
+                FileHandle.standardError.write(Data("The tab's native context-menu view is missing.\n".utf8))
+                return false
+            }
+            let tracking = TabMenuCheckState()
+            let observer = NotificationCenter.default.addObserver(
+                forName: NSMenu.didBeginTrackingNotification, object: nil, queue: .main
+            ) { notification in
+                MainActor.assumeIsolated {
+                    guard let menu = notification.object as? NSMenu else { return }
+                    let actionIndex = menu.indexOfItem(withTitle: action)
+                    let belongsToTab = menu.items.map(\.title) == ["Duplicate", "Reconnect"]
+                        && actionIndex >= 0
+                        && (menu.items[actionIndex].target as? TerminalTabItem.ItemView) === view
+                    let timer = Timer(timeInterval: 0.1, repeats: false) { _ in
+                        MainActor.assumeIsolated {
+                            menu.cancelTracking()
+                            if belongsToTab {
+                                tracking.openedAction = true
+                                menu.performActionForItem(at: actionIndex)
+                            }
+                        }
+                    }
+                    tracking.timers.append(timer)
+                    RunLoop.main.add(timer, forMode: .eventTracking)
+                    RunLoop.main.add(timer, forMode: .default)
+                }
+            }
+            defer {
+                NotificationCenter.default.removeObserver(observer)
+                tracking.timers.forEach { $0.invalidate() }
+            }
+            guard clickTab(id, secondary: !control, control: control) else { return false }
+            for _ in 0..<200 {
+                if completed() { break }
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+            if !tracking.openedAction || !completed() {
+                FileHandle.standardError.write(Data(
+                    "Native \(action) check failed: menu opened \(tracking.openedAction), action completed \(completed()).\n".utf8))
+            }
+            return tracking.openedAction && completed()
+        }
+        func duplicateUsingMenu(_ id: UUID, control: Bool = false) async -> Bool {
+            let count = workspace.tabs.count
+            return await useTabMenu(id, action: "Duplicate", control: control) {
+                workspace.tabs.count == count + 1
+            }
+        }
+        func reconnectUsingMenu(_ id: UUID, control: Bool = false) async -> Bool {
+            guard let before = workspace.tabs.first(where: { $0.id == id }) else { return false }
+            let otherPaneIDs = workspace.tabs.filter { $0.id != id }.flatMap { $0.panes.map(\.id) }
+            let tabIDs = workspace.tabs.map(\.id)
+            guard await useTabMenu(id, action: "Reconnect", control: control, completed: {
+                workspace.tabs.first(where: { $0.id == id })?.panes.first?.id != before.panes.first?.id
+            }), let after = workspace.selectedTab else { return false }
+            return workspace.tabs.map(\.id) == tabIDs && after.id == id
+                && after.profile == before.profile && after.kind == before.kind
+                && after.sideBySide == before.sideBySide
+                && after.panes.map(\.command) == before.panes.map(\.command)
+                && after.panes.allSatisfy { !$0.processExited }
+                && Set(after.panes.map(\.id)).isDisjoint(with: before.panes.map(\.id))
+                && workspace.tabs.filter { $0.id != id }.flatMap { $0.panes.map(\.id) } == otherPaneIDs
         }
         guard capture(output) else { exit(1) }
         workspace.openForwardings()
@@ -301,7 +394,40 @@ private struct WorkspaceView: View {
         guard workspace.selectedTab?.title == "Game workspace",
               tabsAlignWithWorkspace(),
               capture((output as NSString).deletingPathExtension + "-terminal-tab.png") else { exit(1) }
-        for title in ["Studio", "API development", "A long running development workspace", "Tools"] {
+        workspace.openTerminal(title: "Studio", arguments: ["attach", "$0"])
+        let tmuxTab = workspace.selectedTab!
+        workspace.selectTab(workspace.tabs[0].id)
+        try? await Task.sleep(for: .milliseconds(300))
+        guard await duplicateUsingMenu(tmuxTab.id) else { exit(1) }
+        try? await Task.sleep(for: .milliseconds(600))
+        guard let duplicated = workspace.selectedTab, duplicated.kind == .tmux,
+              duplicated.id != tmuxTab.id, duplicated.panes[0].id != tmuxTab.panes[0].id,
+              workspace.tabs[0].kind == .terminal, tabsAlignWithWorkspace(),
+              capture((output as NSString).deletingPathExtension + "-terminal-duplicate.png") else { exit(1) }
+        guard clickTab(tmuxTab.id) else { exit(1) }
+        try? await Task.sleep(for: .milliseconds(200))
+        guard workspace.activeTab == tmuxTab.id else {
+            FileHandle.standardError.write(Data("Normal tab selection was blocked by the context-menu view.\n".utf8))
+            exit(1)
+        }
+        guard clickTab(duplicated.id, close: true) else { exit(1) }
+        try? await Task.sleep(for: .milliseconds(200))
+        guard !workspace.tabs.contains(where: { $0.id == duplicated.id }) else {
+            FileHandle.standardError.write(Data("The tab close button was blocked by the context-menu view.\n".utf8))
+            exit(1)
+        }
+        let shellTab = workspace.tabs[0]
+        guard await duplicateUsingMenu(shellTab.id, control: true),
+              let shellCopy = workspace.selectedTab, shellCopy.kind == .terminal,
+              shellCopy.id != shellTab.id, shellCopy.profile == shellTab.profile else { exit(1) }
+        workspace.closeTab(shellCopy.id)
+        workspace.selectTab(shellTab.id)
+        workspace.terminalExited(tab: tmuxTab.id, pane: tmuxTab.activePane)
+        guard await reconnectUsingMenu(tmuxTab.id),
+              await reconnectUsingMenu(shellTab.id, control: true) else { exit(1) }
+        try? await Task.sleep(for: .milliseconds(600))
+        guard capture((output as NSString).deletingPathExtension + "-terminal-reconnect.png") else { exit(1) }
+        for title in ["API development", "A long running development workspace", "Tools"] {
             workspace.openTerminal(title: title)
         }
         try? await Task.sleep(for: .milliseconds(600))
@@ -328,7 +454,7 @@ private struct WorkspaceView: View {
         try? await Task.sleep(for: .milliseconds(400))
         guard workspace.tabs.isEmpty,
               capture((output as NSString).deletingPathExtension + "-terminal-tabs-closed.png") else { exit(1) }
-        try? Data("Host, flat tmux sessions, section collapse, Files and titlebar terminal tabs UI checks passed.\n".utf8)
+        try? Data("Host, tmux, Files, titlebar alignment, native Duplicate/Reconnect menus, right-click/Control-click, tab selection/close and terminal/tmux icons UI checks passed.\n".utf8)
             .write(to: URL(fileURLWithPath: output + ".passed"))
         exit(0)
     }
@@ -380,11 +506,15 @@ private struct WorkspaceView: View {
                         .frame(width: min(620, max(180, windowWidth - sidebarWidth - 280),
                                           CGFloat(workspace.tabs.count) * 195 + 30), height: 28)
                         .clipped()
-                        .background(WindowFrameReader { tabBarFrame = $0 })
+                        .background(WindowFrameReader(sidebarWidth: sidebarWidth, windowWidth: windowWidth) {
+                            tabBarFrame = $0
+                        })
                 }
             }
             .fixedSize()
-            .background(WindowFrameReader { titlebarLeading = $0.minX })
+            .background(WindowFrameReader(sidebarWidth: sidebarWidth, windowWidth: windowWidth) {
+                titlebarLeading = $0.minX
+            })
         }
     }
 
@@ -760,33 +890,12 @@ private struct WorkspaceView: View {
                         ForEach(workspace.tabs) { tab in
                             let selected = workspace.activeTab == tab.id && !workspace.showingFiles
                                 && workspace.preview == nil && !workspace.showingForwardings && !workspace.showingHost
-                            HStack(spacing: 4) {
-                                Button { workspace.selectTab(tab.id) } label: {
-                                    HStack(spacing: 7) {
-                                        Image(systemName: "terminal").foregroundStyle(Workbench.accent)
-                                        Text(tab.title).lineLimit(1).truncationMode(.tail)
-                                        Spacer(minLength: 0)
-                                        if tab.panes.count > 1 {
-                                            Text("\(tab.panes.count)").foregroundStyle(.secondary)
-                                        }
-                                    }.frame(maxWidth: .infinity, minHeight: 28).contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel("Select \(tab.title)")
-                                Button { workspace.closeTab(tab.id) } label: {
-                                    Image(systemName: "xmark").font(.system(size: 9)).foregroundStyle(.secondary)
-                                        .frame(width: 20, height: 28).contentShape(Rectangle())
-                                }.buttonStyle(.plain).accessibilityLabel("Close \(tab.title)")
-                            }
-                            .font(.system(size: 12)).padding(.leading, 9).padding(.trailing, 3)
+                            TerminalTabItem(tab: tab, selected: selected,
+                                            onSelect: { workspace.selectTab(tab.id) },
+                                            onClose: { workspace.closeTab(tab.id) },
+                                            onDuplicate: { workspace.duplicateTab(tab.id) },
+                                            onReconnect: { workspace.reconnectTab(tab.id) })
                             .frame(width: 190, height: 28)
-                            .background(selected ? Workbench.raised : Workbench.sidebar,
-                                        in: RoundedRectangle(cornerRadius: 6))
-                            .overlay {
-                                RoundedRectangle(cornerRadius: 6)
-                                    .strokeBorder(selected ? Workbench.accent.opacity(0.4) : Workbench.line, lineWidth: 1)
-                            }
-                            .help("\(tab.title) · \(tab.profile.connectionSummary)")
                             .id(tab.id)
                         }
                     }.padding(.horizontal, 1)
@@ -806,7 +915,7 @@ private struct WorkspaceView: View {
 
     private var statusBar: some View {
         HStack(spacing: 8) {
-            Image(systemName: "terminal").foregroundStyle(Workbench.accent)
+            Image(systemName: workspace.selectedTab?.kind.systemImage ?? "terminal").foregroundStyle(Workbench.accent)
             Text(workspace.selectedTab?.profile.connectionSummary ?? "")
             Spacer()
             Text("⌘T  new tab").foregroundStyle(.tertiary)
@@ -997,9 +1106,187 @@ private struct WorkspaceView: View {
     }
 }
 
+@MainActor
+private final class TabMenuCheckState {
+    var openedAction = false
+    var timers: [Timer] = []
+}
+
+/// Use native controls for both tab buttons and their context menu so secondary
+/// clicks are handled by the same AppKit view inside the window toolbar.
+private struct TerminalTabItem: NSViewRepresentable {
+    let tab: TerminalTab
+    let selected: Bool
+    let onSelect: () -> Void
+    let onClose: () -> Void
+    let onDuplicate: () -> Void
+    let onReconnect: () -> Void
+
+    func makeNSView(context: Context) -> ItemView { ItemView() }
+
+    static func dismantleNSView(_ view: ItemView, coordinator: ()) {
+        view.stopMonitoring()
+    }
+
+    func updateNSView(_ view: ItemView, context: Context) {
+        view.identifier = NSUserInterfaceItemIdentifier("terminal-tab-context-\(tab.id.uuidString)")
+        view.onSelect = onSelect
+        view.onClose = onClose
+        view.onDuplicate = onDuplicate
+        view.onReconnect = onReconnect
+        view.update(tab: tab, selected: selected)
+    }
+
+    final class ItemView: NSView {
+        var onSelect: () -> Void = {}
+        var onClose: () -> Void = {}
+        var onDuplicate: () -> Void = {}
+        var onReconnect: () -> Void = {}
+        private let selectButton = TabButton()
+        private let closeButton = TabButton()
+        private let countLabel = CountLabel(labelWithString: "")
+        private var contextMonitor: Any?
+
+        override var isFlipped: Bool { true }
+        override var mouseDownCanMoveWindow: Bool { false }
+        override var intrinsicContentSize: NSSize { NSSize(width: 190, height: 28) }
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+        override init(frame: NSRect) {
+            super.init(frame: frame)
+            wantsLayer = true
+            layer?.cornerRadius = 6
+            layer?.borderWidth = 1
+            for button in [selectButton, closeButton] {
+                button.isBordered = false
+                button.focusRingType = .none
+                button.target = self
+                button.onContextMenu = { [weak self] event in self?.rightMouseDown(with: event) }
+                addSubview(button)
+            }
+            selectButton.action = #selector(selectTab(_:))
+            selectButton.alignment = .left
+            selectButton.imagePosition = .imageLeading
+            selectButton.cell?.lineBreakMode = .byTruncatingTail
+            selectButton.cell?.usesSingleLineMode = true
+            closeButton.action = #selector(closeTab(_:))
+            closeButton.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: nil)?
+                .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 9, weight: .regular))
+            closeButton.contentTintColor = .secondaryLabelColor
+            countLabel.font = .systemFont(ofSize: 11)
+            countLabel.textColor = .secondaryLabelColor
+            countLabel.alignment = .right
+            countLabel.setAccessibilityElement(false)
+            addSubview(countLabel)
+        }
+
+        required init?(coder: NSCoder) { nil }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            stopMonitoring()
+            guard window != nil else { return }
+            // NSToolbar handles secondary clicks before forwarding them to its
+            // embedded controls. Intercept only events that hit this tab.
+            contextMonitor = NSEvent.addLocalMonitorForEvents(matching: [.rightMouseDown, .leftMouseDown]) { [weak self] event in
+                guard let self, let window = self.window, event.window === window,
+                      event.type == .rightMouseDown || event.modifierFlags.contains(.control),
+                      let root = window.contentView?.superview else { return event }
+                var hit = root.hitTest(root.convert(event.locationInWindow, from: nil))
+                while let view = hit {
+                    if view === self {
+                        self.rightMouseDown(with: event)
+                        return nil
+                    }
+                    hit = view.superview
+                }
+                return event
+            }
+        }
+
+        func stopMonitoring() {
+            if let contextMonitor { NSEvent.removeMonitor(contextMonitor) }
+            contextMonitor = nil
+        }
+
+        func update(tab: TerminalTab, selected: Bool) {
+            selectButton.attributedTitle = NSAttributedString(string: tab.title, attributes: [
+                .font: NSFont.systemFont(ofSize: 12), .foregroundColor: NSColor.labelColor
+            ])
+            selectButton.image = NSImage(systemSymbolName: tab.kind.systemImage, accessibilityDescription: tab.kind.label)?
+                .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 13, weight: .regular))
+            selectButton.contentTintColor = NSColor(Workbench.accent)
+            selectButton.setAccessibilityLabel("Select \(tab.kind.label): \(tab.title)")
+            closeButton.setAccessibilityLabel("Close \(tab.title)")
+            countLabel.stringValue = tab.panes.count > 1 ? "\(tab.panes.count)" : ""
+            countLabel.isHidden = tab.panes.count <= 1
+            toolTip = "\(tab.kind.label) · \(tab.title) · \(tab.profile.connectionSummary)"
+            layer?.backgroundColor = NSColor(selected ? Workbench.raised : Workbench.sidebar).cgColor
+            layer?.borderColor = NSColor(selected ? Workbench.accent.opacity(0.4) : Workbench.line).cgColor
+            needsLayout = true
+        }
+
+        override func layout() {
+            super.layout()
+            let countWidth: CGFloat = countLabel.isHidden ? 0 : 20
+            selectButton.frame = NSRect(x: 9, y: 0, width: max(0, bounds.width - 36 - countWidth), height: bounds.height)
+            closeButton.frame = NSRect(x: bounds.width - 23, y: 0, width: 20, height: bounds.height)
+            countLabel.frame = NSRect(x: bounds.width - 46, y: 6, width: 16, height: 16)
+        }
+
+        override func menu(for event: NSEvent) -> NSMenu? {
+            let menu = NSMenu()
+            let duplicate = NSMenuItem(title: "Duplicate", action: #selector(duplicateTab(_:)), keyEquivalent: "")
+            duplicate.target = self
+            duplicate.image = NSImage(systemSymbolName: "plus.square.on.square", accessibilityDescription: nil)
+            menu.addItem(duplicate)
+            let reconnect = NSMenuItem(title: "Reconnect", action: #selector(reconnectTab(_:)), keyEquivalent: "")
+            reconnect.target = self
+            reconnect.image = NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: nil)
+            reconnect.toolTip = "Restart this tab's connections. tmux reattaches to the existing session."
+            menu.addItem(reconnect)
+            return menu
+        }
+
+        override func rightMouseDown(with event: NSEvent) {
+            guard let menu = menu(for: event) else { return }
+            NSMenu.popUpContextMenu(menu, with: event, for: self)
+        }
+
+        override func mouseDown(with event: NSEvent) {
+            if event.modifierFlags.contains(.control) { rightMouseDown(with: event) }
+            else { onSelect() }
+        }
+
+        @objc private func selectTab(_ sender: NSButton) { onSelect() }
+        @objc private func closeTab(_ sender: NSButton) { onClose() }
+        @objc private func duplicateTab(_ sender: NSMenuItem) { onDuplicate() }
+        @objc private func reconnectTab(_ sender: NSMenuItem) { onReconnect() }
+    }
+
+    final class TabButton: NSButton {
+        var onContextMenu: (NSEvent) -> Void = { _ in }
+        override var mouseDownCanMoveWindow: Bool { false }
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+        override func rightMouseDown(with event: NSEvent) { onContextMenu(event) }
+        override func mouseDown(with event: NSEvent) {
+            if event.modifierFlags.contains(.control) { onContextMenu(event) }
+            else { super.mouseDown(with: event) }
+        }
+    }
+
+    final class CountLabel: NSTextField {
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    }
+}
+
 /// Toolbar and split content use separate view hierarchies; compare their frames
 /// in window coordinates so the tabs track the actual sidebar divider.
 private struct WindowFrameReader: NSViewRepresentable {
+    // Explicit layout inputs also refresh probes whose ancestors move while
+    // their own local frames stay unchanged.
+    let sidebarWidth: CGFloat
+    let windowWidth: CGFloat
     let onChange: (CGRect) -> Void
 
     func makeNSView(context: Context) -> FrameView { FrameView(onChange: onChange) }

@@ -89,20 +89,45 @@ struct TerminalPane: Identifiable {
     var processExited = false
 }
 
+enum TerminalTabKind: Equatable {
+    case terminal, tmux
+
+    var label: String { self == .tmux ? "tmux" : "Terminal" }
+    var systemImage: String { self == .tmux ? "rectangle.stack" : "terminal" }
+}
+
 struct TerminalTab: Identifiable {
     let id = UUID()
     let profile: HostProfile
     let title: String
+    let kind: TerminalTabKind
     var panes: [TerminalPane]
     var activePane: UUID
     var sideBySide = true
 
-    init(profile: HostProfile, title: String, command: String) {
+    init(profile: HostProfile, title: String, command: String, kind: TerminalTabKind = .terminal) {
         let pane = TerminalPane(title: title, command: command)
         self.profile = profile
         self.title = title
+        self.kind = kind
         panes = [pane]
         activePane = pane.id
+    }
+
+    init(duplicating source: TerminalTab) {
+        profile = source.profile
+        title = source.title
+        kind = source.kind
+        panes = source.panes
+        activePane = source.activePane
+        sideBySide = source.sideBySide
+        restartPanes()
+    }
+
+    mutating func restartPanes() {
+        let activeIndex = panes.firstIndex { $0.id == activePane } ?? 0
+        panes = panes.map { TerminalPane(title: $0.title, command: $0.command) }
+        activePane = panes[activeIndex].id
     }
 }
 
@@ -429,7 +454,8 @@ final class Workspace: ObservableObject {
             error = "The bundled rmux executable is missing. Rebuild RMux.app."
             return
         }
-        let tab = TerminalTab(profile: profile, title: title, command: command)
+        let tab = TerminalTab(profile: profile, title: title, command: command,
+                              kind: arguments.first == "attach" ? .tmux : .terminal)
         showingHost = false
         showingForwardings = false
         showingFiles = false
@@ -499,6 +525,23 @@ final class Workspace: ObservableObject {
         showingForwardings = false
         showingFiles = false
         activeTab = id
+    }
+
+    func duplicateTab(_ id: UUID) {
+        guard let index = tabs.firstIndex(where: { $0.id == id }) else { return }
+        let duplicate = TerminalTab(duplicating: tabs[index])
+        tabs.insert(duplicate, at: index + 1)
+        selectTab(duplicate.id)
+        monitorConnection(duplicate.profile)
+    }
+
+    func reconnectTab(_ id: UUID) {
+        guard let index = tabs.firstIndex(where: { $0.id == id }) else { return }
+        // Fresh pane identities close the old terminal surfaces and their
+        // stalled processes before TerminalGroup starts the saved commands.
+        tabs[index].restartPanes()
+        selectTab(id)
+        monitorConnection(tabs[index].profile, restart: true)
     }
 
     func closeTab(_ id: UUID) {

@@ -10,6 +10,8 @@ A native macOS workspace for SSH, AWS SSM, terminal splits, tmux sessions, file 
 
 - **SSH and native AWS SSM** — reuse your existing connection settings and credentials. SSM connections require no Session Manager plugin.
 - **Terminal tabs and splits** — tabs live in the window titlebar; each tab supports up to four terminals.
+- **Duplicate tabs** — right-click a tab and choose **Duplicate** to reopen its connections and splits. Terminal and tmux tabs use distinct icons; tmux copies attach to the same remote session.
+- **Reconnect tabs** — choose **Reconnect** below Duplicate after switching networks. The tab keeps its host and splits while rebuilding SSH or SSM connections. tmux reattaches the existing session; ordinary terminals start fresh shells.
 - **Compact tmux sessions** — one row per session, with icons for Claude, Codex, Node, and other commands. Preview a pane or reattach to a session.
 - **Independent Files workspace** — browse local and remote files side by side. Selecting a host automatically chooses SSH SFTP or native SSM transport.
 - **SSH / SSM port forwarding** — save rules in advance and start them on demand to access remote TCP services locally.

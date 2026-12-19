@@ -35,6 +35,9 @@ struct WorkspaceChecks {
         let originalTab = workspace.selectedTab!
         let originalPane = originalTab.panes[0]
         precondition(originalPane.command.hasSuffix("attach|$7"), "Preserve literal session IDs.")
+        precondition(originalTab.kind == .tmux)
+        precondition(originalTab.kind.systemImage != TerminalTabKind.terminal.systemImage,
+                     "Tmux and plain terminal tabs have distinct icons.")
 
         let second = HostProfile(name: "Production", destination: "prod", socketKind: .path, socket: "/tmp/tmux.sock")
         workspace.saveProfile(second)
@@ -56,6 +59,52 @@ struct WorkspaceChecks {
         workspace.selectHost(second.id)
         workspace.openTerminal()
         let secondTab = workspace.activeTab!
+        precondition(workspace.selectedTab!.kind == .terminal)
+        workspace.terminalExited(tab: originalTab.id, pane: originalPane.id)
+        let source = workspace.tabs.first { $0.id == originalTab.id }!
+        workspace.duplicateTab(originalTab.id)
+        let copy = workspace.selectedTab!
+        precondition(workspace.tabs[1].id == copy.id, "Insert the copy next to the source tab.")
+        precondition(copy.profile == first && workspace.selectedHostID == first.id,
+                     "Duplicate the right-clicked tab's host, even if another tab is selected.")
+        precondition(copy.kind == .tmux && copy.title == source.title)
+        precondition(copy.panes.map(\.command) == source.panes.map(\.command),
+                     "Reattach the same tmux session and preserve each split's connection command.")
+        precondition(copy.sideBySide == source.sideBySide && copy.panes.count == source.panes.count)
+        precondition(Set(copy.panes.map(\.id)).isDisjoint(with: source.panes.map(\.id))
+                     && copy.id != source.id, "Create independent terminal surfaces.")
+        precondition(copy.activePane == copy.panes[0].id && copy.panes.allSatisfy { !$0.processExited },
+                     "Start fresh processes and retain the active split position.")
+        precondition(workspace.tabs[0].panes[0].id == originalPane.id
+                     && workspace.tabs[0].panes[0].processExited,
+                     "Duplicating must preserve the source tab and its exit state.")
+        workspace.closeTab(copy.id)
+        workspace.selectTab(secondTab)
+        let countBeforeMissingDuplicate = workspace.tabs.count
+        workspace.duplicateTab(UUID())
+        precondition(workspace.tabs.count == countBeforeMissingDuplicate && workspace.activeTab == secondTab)
+        let tabsBeforeReconnect = workspace.tabs.map(\.id)
+        let otherPaneIDs = workspace.selectedTab!.panes.map(\.id)
+        workspace.reconnectTab(originalTab.id)
+        let reconnected = workspace.selectedTab!
+        precondition(workspace.tabs.map(\.id) == tabsBeforeReconnect && reconnected.id == source.id,
+                     "Reconnect the right-clicked tab in place without adding or reordering tabs.")
+        precondition(reconnected.profile == source.profile && reconnected.kind == .tmux
+                     && reconnected.panes.map(\.command) == source.panes.map(\.command)
+                     && reconnected.sideBySide == source.sideBySide,
+                     "Keep the saved SSH connection, tmux session, shell splits and orientation.")
+        precondition(Set(reconnected.panes.map(\.id)).isDisjoint(with: source.panes.map(\.id))
+                     && reconnected.panes.allSatisfy { !$0.processExited }
+                     && reconnected.activePane == reconnected.panes[0].id,
+                     "Replace stalled or exited panes and preserve the focused split position.")
+        workspace.terminalExited(tab: source.id, pane: source.panes[0].id)
+        precondition(workspace.selectedTab!.panes.allSatisfy { !$0.processExited },
+                     "A delayed exit from an old connection must not mark a replacement pane exited.")
+        precondition(workspace.tabs.first { $0.id == secondTab }!.panes.map(\.id) == otherPaneIDs,
+                     "Reconnecting one tab must not restart another tab's connection.")
+        workspace.reconnectTab(UUID())
+        precondition(workspace.tabs.map(\.id) == tabsBeforeReconnect && workspace.activeTab == originalTab.id)
+        workspace.selectTab(secondTab)
         workspace.cycleTab(-1)
         precondition(workspace.activeTab == originalTab.id)
         precondition(workspace.selectedHostID == first.id, "Selecting a terminal also selects its host context.")
@@ -70,6 +119,15 @@ struct WorkspaceChecks {
         precondition(restored.selectedHostID == first.id, "Restore the selected host.")
         workspace.removeProfile(first.id)
         precondition(workspace.selectedTab!.profile == first, "Removing a host must preserve its open tabs.")
+        workspace.duplicateTab(originalTab.id)
+        precondition(workspace.selectedTab!.profile == first
+                     && workspace.selectedTab!.panes.map(\.command) == source.panes.map(\.command),
+                     "Duplicate using the original connection snapshot after a host is removed.")
+        workspace.closeTab(workspace.activeTab!)
+        workspace.reconnectTab(originalTab.id)
+        precondition(workspace.selectedTab!.profile == first
+                     && workspace.selectedTab!.panes.map(\.command) == source.panes.map(\.command),
+                     "Reconnect a removed host using the tab's original connection snapshot.")
         workspace.removeProfile(second.id)
         precondition(workspace.selectedProfile?.destination == "old-devbox", "Select a remaining host.")
         workspace.removeProfile(workspace.selectedHostID!)
@@ -177,6 +235,25 @@ struct WorkspaceChecks {
         precondition(workspace.selectedTab!.panes[1].command.contains("--ssm-target|i-0123456789abcdef0"),
                      "A split keeps its SSM transport when the sidebar selects SSH.")
         precondition(workspace.selectedTab!.panes[0].id == ssmTab.panes[0].id)
+        workspace.openFiles(profile: first)
+        workspace.duplicateTab(ssmTab.id)
+        precondition(workspace.selectedTab!.profile == ssm && workspace.selectedTab!.kind == .terminal
+                     && workspace.selectedTab!.panes.count == 2 && !workspace.showingFiles,
+                     "Duplicate an SSM terminal and its splits while dismissing the Files workspace.")
+        precondition(workspace.selectedTab!.panes.allSatisfy {
+            $0.command.contains("--ssm-target|i-0123456789abcdef0") && $0.command.hasSuffix("shell")
+        }, "New SSM shell processes retain their own transport.")
+        workspace.closeTab(workspace.activeTab!)
+        let ssmBeforeReconnect = workspace.tabs.first { $0.id == ssmTab.id }!
+        workspace.openFiles(profile: first)
+        workspace.reconnectTab(ssmTab.id)
+        let ssmReconnected = workspace.selectedTab!
+        precondition(ssmReconnected.id == ssmTab.id && ssmReconnected.profile == ssm
+                     && ssmReconnected.kind == .terminal && !workspace.showingFiles
+                     && ssmReconnected.panes.map(\.command) == ssmBeforeReconnect.panes.map(\.command)
+                     && Set(ssmReconnected.panes.map(\.id)).isDisjoint(with: ssmBeforeReconnect.panes.map(\.id))
+                     && ssmReconnected.activePane == ssmReconnected.panes[1].id,
+                     "Reconnect SSM shells with the saved transport and focused split, even while Files is open.")
         workspace.saveProfile(ssm)
         let tabsBeforeSftp = workspace.tabs.count
         workspace.openTerminal(arguments: ["sftp"])
@@ -294,6 +371,18 @@ struct WorkspaceChecks {
 
         var reachable = true
         var tmuxAvailable = true
+        var reconnectChecks = 0
+        let reconnecting = Workspace(defaults: defaults, terminalCommand: { _, _ in "test" },
+                                    checkConnection: { _ in reconnectChecks += 1 },
+                                    connectionCheckInterval: .seconds(3600))
+        reconnecting.saveProfile(first)
+        reconnecting.openTerminal()
+        try await waitUntil { reconnectChecks == 1 }
+        reconnecting.reconnectTab(reconnecting.activeTab!)
+        try await waitUntil { reconnectChecks == 2 }
+        precondition(reconnecting.canFindSessions,
+                     "Reconnect immediately restarts host health checks after a network change.")
+        reconnecting.disconnectHost(first.id)
         let connected = Workspace(defaults: defaults, terminalCommand: { _, _ in "test" },
                                   checkConnection: { _ in
             try await Task.sleep(for: .milliseconds(20))
@@ -445,6 +534,6 @@ struct WorkspaceChecks {
         {"event":"connection_error","local_port":8080,"active":0,"message":"Connection refused"}
         """#.utf8))
         precondition(event.message == "Connection refused" && event.localPort == 8080)
-        print("Workspace checks passed: host contexts, tmux collapse and active-pane icons, independent connections, splits, files and forwarding lifecycle.")
+        print("Workspace checks passed: host contexts, tmux icons, duplicate/reconnect snapshots and stale exits, connection health checks, splits, files and forwarding lifecycle.")
     }
 }
