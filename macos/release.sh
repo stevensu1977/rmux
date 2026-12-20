@@ -44,7 +44,8 @@ if $publish; then gh auth status >/dev/null 2>&1 || fail "Run gh auth login firs
 build_dir="$repo_dir/macos/.build"
 mkdir -p "$build_dir"
 stage=$(mktemp -d "$build_dir/release-$version.XXXXXX")
-trap 'printf "Release stopped. Local artifacts and logs: %s\n" "$stage" >&2' ERR
+phase="signing and notarization preflight"
+trap 'printf "Release stopped during %s. Local artifacts and logs: %s\n" "$phase" "$stage" >&2' ERR
 profile=${RMUX_NOTARY_PROFILE:-RMux}
 identity=${RMUX_SIGN_IDENTITY:-}
 if [[ -z "$identity" ]]; then
@@ -61,6 +62,7 @@ xcrun notarytool history --keychain-profile "$profile" --output-format json \
     >"$stage/notary-history.json" 2>"$stage/notary-history.log"
 
 # Update only release metadata. Credentials and signing identities stay local.
+phase="version and changelog updates"
 python3 - "$version" "$repo" "$stage/RELEASE-NOTES.md" <<'PY'
 from datetime import datetime, timezone
 from pathlib import Path
@@ -110,25 +112,31 @@ git status --porcelain >"$stage/source.status"
 kit="ghostty-v1.3.1-arm64"
 if [[ -f "$build_dir/$kit/.archive-v2" ]]; then ln -s "$build_dir/$kit" "$stage/$kit"; fi
 printf 'Building RMux %s. Logs: %s\n' "$version" "$stage"
+phase="workspace checks (workspace-checks.log)"
 bash macos/test.sh >"$stage/workspace-checks.log" 2>&1
+phase="app build (build.log)"
 RMUX_BUILD_DIR="$stage" RMUX_SIGN_IDENTITY="$identity" bash macos/build.sh >"$stage/build.log" 2>&1
+phase="signature verification (signature.log)"
 app="$stage/RMux.app"
 codesign --display --verbose=4 "$app" >"$stage/signature.log" 2>&1
 grep -q '^Authority=Developer ID Application:' "$stage/signature.log" \
     || fail "The app does not have a Developer ID Application signature."
 ditto -c -k --keepParent "$app" "$stage/submission.zip"
 printf 'Submitting for Apple notarization...\n'
+phase="Apple notarization (notary-result.json and notary-result.log)"
 xcrun notarytool submit "$stage/submission.zip" --keychain-profile "$profile" \
     --wait --output-format json >"$stage/notary-result.json" 2>"$stage/notary-result.log"
 python3 - "$stage/notary-result.json" <<'PY'
 import json, sys
 assert json.load(open(sys.argv[1]))["status"] == "Accepted", "Apple did not accept this submission."
 PY
+phase="ticket stapling (stapler.log)"
 xcrun stapler staple "$app" >"$stage/stapler.log" 2>&1
 ditto -c -k --keepParent "$app" "$stage/RMux.zip"
 mkdir "$stage/verify"
 ditto -x -k "$stage/RMux.zip" "$stage/verify"
 verified="$stage/verify/RMux.app"
+phase="download verification (verification.log)"
 codesign --verify --deep --strict "$verified" >"$stage/verification.log" 2>&1
 xcrun stapler validate "$verified" >>"$stage/verification.log" 2>&1
 spctl --assess --type execute --verbose=2 "$verified" >>"$stage/verification.log" 2>&1
@@ -137,6 +145,18 @@ grep -q 'Notarized Developer ID' "$stage/verification.log" || fail "Gatekeeper v
 python3 - "$verified/Contents/Info.plist" "$version" <<'PY'
 import plistlib, sys
 assert plistlib.load(open(sys.argv[1], "rb"))["CFBundleShortVersionString"] == sys.argv[2]
+PY
+python3 - "$verified" >>"$stage/verification.log" 2>&1 <<'PY'
+from pathlib import Path
+import re, subprocess, sys
+for name in ["RMuxApp", "rmux"]:
+    output = subprocess.check_output(["xcrun", "vtool", "-show-build",
+                                      str(Path(sys.argv[1]) / "Contents/MacOS" / name)], text=True)
+    minimums = re.findall(r"\bminos\s+([0-9.]+)", output)
+    assert minimums, f"{name}: missing macOS deployment target"
+    assert all(tuple(map(int, value.split(".")[:2])) <= (14, 0) for value in minimums), \
+        f"{name}: deployment target exceeds macOS 14: {minimums}"
+    print(f"{name}: verified macOS minimum {', '.join(minimums)}")
 PY
 for check in --renderer-check --selection-copy-check --link-open-check; do
     "$verified/Contents/MacOS/RMuxApp" "$check" >>"$stage/verification.log" 2>&1
@@ -159,11 +179,15 @@ if ! $publish; then
     exit 0
 fi
 if ! git diff --quiet HEAD -- Cargo.toml Cargo.lock macos/Info.plist CHANGELOG.md; then
+    phase="release metadata commit"
     git add -- Cargo.toml Cargo.lock macos/Info.plist CHANGELOG.md
     git commit -m "Release $tag"
 fi
+phase="branch push"
 git push origin "HEAD:refs/heads/$branch"
+phase="release tag"
 git tag -a "$tag" -m "RMux $tag"
 git push origin "refs/tags/$tag"
+phase="GitHub release upload"
 gh release create "$tag" --repo "$repo" --verify-tag --title "RMux $tag" \
     --notes-file "$stage/RELEASE-NOTES.md" "$stage/RMux.zip" "$stage/SHA256SUMS"

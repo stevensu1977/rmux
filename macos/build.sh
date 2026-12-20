@@ -1,6 +1,11 @@
 #!/bin/bash
 set -euo pipefail
 
+# Shell startup files may export flags for unrelated Homebrew packages.
+# Keep bundled dependencies independent of those flags and the host OS version.
+unset CFLAGS CPPFLAGS CXXFLAGS LDFLAGS
+export MACOSX_DEPLOYMENT_TARGET=14.0
+
 macos_dir=$(cd "$(dirname "$0")" && pwd)
 repo_dir=$(dirname "$macos_dir")
 build_dir=${RMUX_BUILD_DIR:-"$macos_dir/.build"}

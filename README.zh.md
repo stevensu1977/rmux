@@ -83,6 +83,8 @@ bash macos/release.sh 0.1.2 --publish
 
 不加 `--publish` 时只准备本地安装包，不会 commit、push 或发布。检查并提交生成的版本与 changelog 修改后，可重新加上 `--publish` 执行。可通过 `RMUX_NOTARY_PROFILE` 指定其他钥匙串配置；安装了多个签名身份时，通过 `RMUX_SIGN_IDENTITY` 选择。上述值只放在本地环境变量中。
 
+如果更新版本后执行失败，检查并提交已生成的版本信息，再使用相同版本号重试即可。脚本会报告失败阶段和日志目录。构建会忽略全局 `CFLAGS`、`CPPFLAGS`、`CXXFLAGS`、`LDFLAGS`，并指定 macOS 14 为最低部署版本；发布时会验证两个内置可执行文件的最低系统版本。
+
 ### GUI 工作区
 
 1. 点击 **Add a Host** 或侧栏 **+**，填写显示名称并选择 **Connection**：

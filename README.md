@@ -96,6 +96,8 @@ The script updates the app and CLI versions, moves the changelog into the new re
 
 Omit `--publish` to prepare and inspect the package locally without committing or publishing. Commit the resulting version/changelog changes before rerunning with `--publish`. Set `RMUX_NOTARY_PROFILE` to use another Keychain profile, or `RMUX_SIGN_IDENTITY` if multiple signing identities are installed. Keep those values in your local environment.
 
+If a run fails after updating versions, review and commit the generated metadata, then rerun the same version. The script reports the failed phase and log directory. Builds ignore global `CFLAGS`, `CPPFLAGS`, `CXXFLAGS`, and `LDFLAGS` and target macOS 14; the release verifies the minimum OS version of both bundled executables.
+
 ### Using the workspace
 
 #### Hosts and connections
