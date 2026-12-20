@@ -25,16 +25,35 @@ final class GhosttyRuntime {
         }
         callbacks.action_cb = { _, target, action in
             guard target.tag == GHOSTTY_TARGET_SURFACE,
-                  let surface = target.target.surface else { return false }
-            if action.tag == GHOSTTY_ACTION_SHOW_CHILD_EXITED,
-               let userdata = ghostty_surface_userdata(surface) {
-                let view = Unmanaged<TerminalSurface>.fromOpaque(userdata).takeUnretainedValue()
+                  let surface = target.target.surface,
+                  let userdata = ghostty_surface_userdata(surface) else { return false }
+            let view = Unmanaged<TerminalSurface>.fromOpaque(userdata).takeUnretainedValue()
+            switch action.tag {
+            case GHOSTTY_ACTION_SHOW_CHILD_EXITED:
                 DispatchQueue.main.async { view.onExit() }
                 return false
+            case GHOSTTY_ACTION_OPEN_URL:
+                let value = action.action.open_url
+                if let pointer = value.url {
+                    // Ghostty owns this buffer only for the duration of the callback.
+                    let text = String(decoding: UnsafeRawBufferPointer(start: pointer, count: Int(value.len)), as: UTF8.self)
+                    view.openWebLink(text)
+                }
+                // Handled even for unsupported schemes: don't invoke Ghostty's fallback opener.
+                return true
+            case GHOSTTY_ACTION_MOUSE_OVER_LINK:
+                let value = action.action.mouse_over_link
+                let text = value.url.map {
+                    String(decoding: UnsafeRawBufferPointer(start: $0, count: Int(value.len)), as: UTF8.self)
+                }
+                view.setHoveredLink(text)
+                return true
+            case GHOSTTY_ACTION_RENDER:
+                ghostty_surface_draw(surface)
+                return true
+            default:
+                return false
             }
-            guard action.tag == GHOSTTY_ACTION_RENDER else { return false }
-            ghostty_surface_draw(surface)
-            return true
         }
         callbacks.read_clipboard_cb = { _, _, _ in false }
         callbacks.confirm_read_clipboard_cb = { _, _, _, _ in }
@@ -74,12 +93,18 @@ final class TerminalSurface: NSView, NSTextInputClient {
     private var interpreting = false
     private var didCommand = false
     private let clipboard: NSPasteboard
+    private let openURL: (URL) -> Void
+    private var hoveredLink: String?
+    private var mouseLocation: NSPoint?
+    private var mouseModifierBits: UInt32?
 
     init(command: String, clipboard: NSPasteboard = .general,
+         openURL: @escaping (URL) -> Void = { NSWorkspace.shared.open($0) },
          onClose: @escaping () -> Void, onFocus: @escaping () -> Void = {},
          onExit: @escaping () -> Void = {}) {
         self.command = command
         self.clipboard = clipboard
+        self.openURL = openURL
         self.onClose = onClose
         self.onFocus = onFocus
         self.onExit = onExit
@@ -285,12 +310,53 @@ final class TerminalSurface: NSView, NSTextInputClient {
         return ghostty_input_mods_e(pairs.reduce(0) { $0 | (flags.contains($1.0) ? $1.1.rawValue : 0) })
     }
 
+    private func mouseModifiers(_ event: NSEvent) -> ghostty_input_mods_e {
+        var mods = modifiers(event)
+        if event.modifierFlags.contains(.command), let surface, ghostty_surface_mouse_captured(surface) {
+            // Ghostty uses Shift to release application mouse capture, then strips
+            // that modifier for link matching. Reserve Command-click locally in TUIs.
+            mods = ghostty_input_mods_e(mods.rawValue | GHOSTTY_MODS_SHIFT.rawValue)
+        }
+        return mods
+    }
+
+    fileprivate func openWebLink(_ text: String) {
+        guard let url = URL(string: text),
+              let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme),
+              let host = url.host, !host.isEmpty else { return }
+        DispatchQueue.main.async { [weak self] in self?.openURL(url) }
+    }
+
+    fileprivate func setHoveredLink(_ text: String?) {
+        let link = text.flatMap { $0.isEmpty ? nil : $0 }
+        guard hoveredLink != link else { return }
+        hoveredLink = link
+        toolTip = link
+        window?.invalidateCursorRects(for: self)
+        if mouseLocation != nil { (link == nil ? NSCursor.iBeam : .pointingHand).set() }
+    }
+
+    override func resetCursorRects() {
+        addCursorRect(bounds, cursor: hoveredLink == nil ? .iBeam : .pointingHand)
+    }
+
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         for area in trackingAreas { removeTrackingArea(area) }
-        addTrackingArea(NSTrackingArea(rect: .zero, options: [.inVisibleRect, .activeInKeyWindow, .mouseMoved], owner: self, userInfo: nil))
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.inVisibleRect, .activeInKeyWindow, .mouseMoved, .mouseEnteredAndExited], owner: self, userInfo: nil))
     }
 
+    override func mouseEntered(with event: NSEvent) { moveMouse(event) }
+    override func mouseExited(with event: NSEvent) {
+        mouseLocation = nil
+        mouseModifierBits = nil
+        if let surface { ghostty_surface_mouse_pos(surface, -1, -1, mouseModifiers(event)) }
+        setHoveredLink(nil)
+    }
+    override func flagsChanged(with event: NSEvent) {
+        guard let point = mouseLocation else { return }
+        updateMouse(at: point, event: event)
+    }
     override func mouseMoved(with event: NSEvent) { moveMouse(event) }
     override func mouseDragged(with event: NSEvent) { moveMouse(event) }
     override func rightMouseDragged(with event: NSEvent) { moveMouse(event) }
@@ -300,16 +366,26 @@ final class TerminalSurface: NSView, NSTextInputClient {
     override func rightMouseUp(with event: NSEvent) { button(event, GHOSTTY_MOUSE_RELEASE, GHOSTTY_MOUSE_RIGHT) }
 
     private func moveMouse(_ event: NSEvent) {
+        updateMouse(at: convert(event.locationInWindow, from: nil), event: event)
+    }
+
+    private func updateMouse(at point: NSPoint, event: NSEvent) {
         guard let surface else { return }
-        let point = convert(event.locationInWindow, from: nil)
-        ghostty_surface_mouse_pos(surface, point.x, point.y, modifiers(event))
+        let mods = mouseModifiers(event)
+        if mouseModifierBits != mods.rawValue {
+            // Invalidate Ghostty's same-cell link cache when only modifiers change.
+            ghostty_surface_mouse_pos(surface, -1, -1, mods)
+            mouseModifierBits = mods.rawValue
+        }
+        mouseLocation = point
+        ghostty_surface_mouse_pos(surface, point.x, point.y, mods)
     }
 
     private func button(_ event: NSEvent, _ state: ghostty_input_mouse_state_e, _ button: ghostty_input_mouse_button_e) {
         guard let surface else { return }
         window?.makeFirstResponder(self)
         moveMouse(event)
-        _ = ghostty_surface_mouse_button(surface, state, button, modifiers(event))
+        _ = ghostty_surface_mouse_button(surface, state, button, mouseModifiers(event))
     }
 
     override func scrollWheel(with event: NSEvent) {
@@ -477,17 +553,143 @@ final class TerminalSurface: NSView, NSTextInputClient {
         guard action("csi:?1000l") else { return false }
         guard waitUntil({ !ghostty_surface_mouse_captured(surface) }) else { return false }
 
-        // Remote OSC 52 requests must not gain clipboard access when local
-        // copy-on-select is connected to the runtime callback.
+        // tmux uses OSC 52 to copy its own selection to the terminal's
+        // clipboard, independently of Ghostty's local text selection.
         resetClipboard()
-        guard action("text:\\x1b]52;c;cmVtb3RlIGNvcHk=\\x07clipboard-check-done") else { return false }
+        let tmuxCopy = "tmux copy\n中文复制🙂"
+        let encoded = Data(tmuxCopy.utf8).base64EncodedString()
+        guard action("text:\\x1b]52;c;\(encoded)\\x07clipboard-check-done") else { return false }
         guard waitUntil({ terminal.viewportText()?.contains("clipboard-check-done") == true }),
-              require(contents() == "unchanged", "remote OSC 52 writes remain disabled") else { return false }
+              require(waitUntil { contents() == tmuxCopy },
+                      "OSC 52 writes copy Unicode multiline text to the host clipboard") else { return false }
         pauseClicks()
         click(1)
         resetClipboard()
         terminal.copy(nil)
         return require(contents() == "unchanged", "copy without a selection preserves clipboard contents")
+    }
+
+    static func checkLinkOpen() -> Bool {
+        _ = NSApplication.shared.setActivationPolicy(.accessory)
+        let plain = "https://example.test/plain"
+        let markdown = "https://example.test/screenshots/preview.jpg?size=large#image"
+        let local = "http://localhost:8765/view?q=demo#part"
+        let wrapped = "https://example.test/" + String(repeating: "segment/", count: 24) + "image.png?width=1024&mode=fit#preview"
+        let osc8 = "https://example.test/hidden-destination"
+        let fixture = "\u{1b}[2J\u{1b}[3J\u{1b}[H\(plain)\n[preview](\(markdown))\n\(local)\n\(wrapped)\n\u{1b}]8;;\(osc8)\u{7}Open screenshot\u{1b}]8;;\u{7}\n\u{1b}]8;;file:///tmp/rmux-link-check\u{7}Unsupported link\u{1b}]8;;\u{7}\nlink-check-ready\n"
+        let script = FileManager.default.temporaryDirectory.appendingPathComponent("rmux-link-check-\(UUID().uuidString).sh")
+        let shell = "printf '%s' '\(fixture)'\nstty raw -echo\nexec /bin/cat\n"
+        do { try shell.write(to: script, atomically: true, encoding: .utf8) }
+        catch { return false }
+        defer { try? FileManager.default.removeItem(at: script) }
+        let clipboard = NSPasteboard.withUniqueName()
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 640, height: 600),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        var opened: [URL] = []
+        let terminal = TerminalSurface(command: "/bin/sh '\(script.path)'", clipboard: clipboard,
+                                       openURL: { opened.append($0) }, onClose: {})
+        terminal.setVisible(true)
+        window.contentView = terminal
+        window.orderFront(nil)
+        defer {
+            terminal.close()
+            window.orderOut(nil)
+            clipboard.releaseGlobally()
+        }
+        func waitUntil(_ predicate: () -> Bool) -> Bool {
+            let deadline = Date().addingTimeInterval(5)
+            while Date() < deadline {
+                if predicate() { return true }
+                RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+            }
+            return false
+        }
+        func require(_ condition: Bool, _ message: String) -> Bool {
+            if !condition { FileHandle.standardError.write(Data("Link check failed: \(message)\n".utf8)) }
+            return condition
+        }
+        guard waitUntil({ terminal.viewportText()?.contains("link-check-ready") == true }),
+              let surface = terminal.surface else { return require(false, "fixture output") }
+        let size = ghostty_surface_size(surface)
+        let scale = window.backingScaleFactor
+        func point(_ column: Int, _ row: Int) -> NSPoint {
+            NSPoint(x: 12 + (Double(column) + 0.5) * Double(size.cell_width_px) / scale,
+                    y: 10 + (Double(row) + 0.5) * Double(size.cell_height_px) / scale)
+        }
+        func event(_ type: NSEvent.EventType, _ point: NSPoint, _ flags: NSEvent.ModifierFlags) -> NSEvent {
+            NSEvent.mouseEvent(with: type, location: terminal.convert(point, to: nil), modifierFlags: flags,
+                               timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                               context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
+        }
+        func flagsChanged(_ flags: NSEvent.ModifierFlags) {
+            let event = NSEvent.keyEvent(with: .flagsChanged, location: .zero, modifierFlags: flags,
+                                        timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                                        context: nil, characters: "", charactersIgnoringModifiers: "",
+                                        isARepeat: false, keyCode: 0x37)!
+            terminal.flagsChanged(with: event)
+        }
+        func click(_ point: NSPoint, flags: NSEvent.ModifierFlags = .command) {
+            terminal.mouseMoved(with: event(.mouseMoved, point, flags))
+            terminal.mouseDown(with: event(.leftMouseDown, point, flags))
+            terminal.mouseUp(with: event(.leftMouseUp, point, flags))
+        }
+        func expectOpen(_ url: String, at point: NSPoint) -> Bool {
+            let before = opened.count
+            click(point)
+            guard require(waitUntil { opened.count == before + 1 }, "Command-click opens \(url)") else { return false }
+            return require(opened.last?.absoluteString == url, "complete URL, without Markdown delimiters or line breaks")
+        }
+        func drainCallbacks() { RunLoop.current.run(until: Date().addingTimeInterval(0.08)) }
+        func action(_ value: String) -> Bool {
+            value.withCString { ghostty_surface_binding_action(surface, $0, UInt(value.utf8.count)) }
+        }
+        let plainPoint = point(12, 0)
+        click(plainPoint, flags: [])
+        drainCallbacks()
+        guard require(opened.isEmpty, "ordinary clicks do not open a browser") else { return false }
+        terminal.mouseMoved(with: event(.mouseMoved, plainPoint, []))
+        flagsChanged(.command)
+        guard require(terminal.hoveredLink == plain && terminal.toolTip == plain, "Command hover without moving the pointer") else { return false }
+        flagsChanged([])
+        guard require(terminal.hoveredLink == nil && terminal.toolTip == nil, "releasing Command clears link hover") else { return false }
+        guard expectOpen(plain, at: plainPoint),
+              expectOpen(markdown, at: point(22, 1)),
+              expectOpen(local, at: point(12, 2)),
+              expectOpen(wrapped, at: point(12, 3)),
+              expectOpen(wrapped, at: point(5, 4)) else { return false }
+        let oscRow = 3 + (wrapped.utf8.count + Int(size.columns) - 1) / Int(size.columns)
+        guard expectOpen(osc8, at: point(5, oscRow)) else { return false }
+        let before = opened.count
+        click(point(5, oscRow + 1))
+        drainCallbacks()
+        guard require(opened.count == before, "unsupported OSC 8 schemes are handled without a fallback launch") else { return false }
+        terminal.mouseMoved(with: event(.mouseMoved, plainPoint, .command))
+        terminal.mouseDown(with: event(.leftMouseDown, plainPoint, .command))
+        let dragPoint = point(22, 0)
+        terminal.mouseDragged(with: event(.leftMouseDragged, dragPoint, .command))
+        terminal.mouseUp(with: event(.leftMouseUp, dragPoint, .command))
+        drainCallbacks()
+        guard require(opened.count == before, "dragging over a link does not open it") else { return false }
+
+        guard action("csi:?1000h"), waitUntil({ ghostty_surface_mouse_captured(surface) }) else {
+            return require(false, "application mouse reporting enabled")
+        }
+        // Simulate a TUI that also asks to capture Shift; local gestures stay available.
+        guard action("csi:>1s") else { return false }
+        terminal.mouseMoved(with: event(.mouseMoved, plainPoint, []))
+        flagsChanged(.command)
+        guard require(terminal.hoveredLink == plain, "Command hover bypasses application capture") else { return false }
+        guard expectOpen(plain, at: plainPoint), expectOpen(osc8, at: point(5, oscRow)) else { return false }
+        let after = opened.count
+        click(plainPoint, flags: [])
+        drainCallbacks()
+        guard require(opened.count == after, "ordinary captured clicks do not open links") else { return false }
+        let exitEvent = NSEvent.enterExitEvent(with: .mouseExited, location: terminal.convert(plainPoint, to: nil),
+                                              modifierFlags: .command, timestamp: ProcessInfo.processInfo.systemUptime,
+                                              windowNumber: window.windowNumber, context: nil, eventNumber: 0,
+                                              trackingNumber: 0, userData: nil)!
+        terminal.mouseExited(with: exitEvent)
+        return require(terminal.hoveredLink == nil && terminal.toolTip == nil, "leaving the terminal clears link hover")
     }
 
     static func checkRenderer(command: String) -> Bool {

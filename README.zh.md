@@ -71,6 +71,18 @@ ditto -c -k --keepParent macos/.build/RMux.app macos/.build/RMux.zip
 
 Developer ID 签名和 Apple 公证是两个步骤；此构建命令不会提交公证。GitHub Actions 未配置签名身份时仍生成 ad hoc 开发包。
 
+### 发布 GitHub Release
+
+先在 `CHANGELOG.md` 的 **Unreleased** 下补充更新内容并提交源代码修改，然后运行：
+
+```sh
+bash macos/release.sh 0.1.2 --publish
+```
+
+脚本会更新应用和 CLI 版本、整理 changelog、在独立目录构建，使用本地 Developer ID Application 证书签名，通过钥匙串中的 `RMux` 凭证配置完成 Apple 公证，并验证解压后的安装包。加上 `--publish` 后，会提交版本信息、将当前分支和版本标签推送到 `origin`，并上传 `RMux.zip` 与 `SHA256SUMS`，使用 changelog 作为发布说明。需要先登录 GitHub CLI。
+
+不加 `--publish` 时只准备本地安装包，不会 commit、push 或发布。检查并提交生成的版本与 changelog 修改后，可重新加上 `--publish` 执行。可通过 `RMUX_NOTARY_PROFILE` 指定其他钥匙串配置；安装了多个签名身份时，通过 `RMUX_SIGN_IDENTITY` 选择。上述值只放在本地环境变量中。
+
 ### GUI 工作区
 
 1. 点击 **Add a Host** 或侧栏 **+**，填写显示名称并选择 **Connection**：
@@ -90,7 +102,11 @@ Developer ID 签名和 Apple 公证是两个步骤；此构建命令不会提交
 
 终端命令退出后会保留输出，方便查看连接错误。按任意键或使用 `⌘W` 关闭该 pane。
 
-终端选区与复制使用 Ghostty 原生行为：拖动选中文字、双击选词、三击选行，松开鼠标后自动复制到 macOS 剪贴板。也可以使用 `⌘C` 复制当前选区、`⌘V` 粘贴。tmux、Vim 等应用接管鼠标时，可按住 `⇧` 进行终端文字选择。远端 OSC 52 剪贴板访问已禁用。
+终端选区与复制使用 Ghostty 原生行为：拖动选中文字、双击选词、三击选行，松开鼠标后自动复制到 macOS 剪贴板。也可以使用 `⌘C` 复制当前选区、`⌘V` 粘贴。tmux、Vim 等应用接管鼠标时，可按住 `⇧` 进行终端文字选择。
+
+tmux 的 **Copy / Copy and send to terminal** 可通过 OSC 52 将选区写入 macOS 剪贴板。终端中的程序可以写入剪贴板，读取剪贴板的请求会被拒绝。tmux 需要启用向外层终端发送复制内容（`set-clipboard` 为 `on` 或 `external`，且外层终端支持 `Ms` 能力）。
+
+按住 `⌘` 点击 HTTP / HTTPS 链接，可使用系统默认浏览器打开。按住 Command 悬停时显示手形光标和链接地址提示。支持普通 URL、Markdown 中的 URL、自动换行的长 URL 和 OSC 8 超链接，在 tmux 等接管鼠标的应用内也可使用。
 
 | 快捷键 | 操作 |
 | --- | --- |
@@ -196,6 +212,7 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 bash macos/test.sh  # macOS GUI 主机、tmux 折叠、图标、分屏、Files 与转发状态检查
 macos/.build/RMux.app/Contents/MacOS/RMuxApp --selection-copy-check  # 原生剪贴板检查，需先构建应用
+macos/.build/RMux.app/Contents/MacOS/RMuxApp --link-open-check       # 原生链接检查，不会实际打开浏览器
 ```
 
 后续开发方向包括 RMux 启动的 Agent 的结构化事件和通知。

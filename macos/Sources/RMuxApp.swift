@@ -5,9 +5,20 @@ import SwiftUI
 @MainActor
 enum RMuxMain {
     static func main() {
+        if CommandLine.arguments.dropFirst().first == "--link-open-check" {
+            guard TerminalSurface.checkLinkOpen() else { exit(1) }
+            print("Native terminal link checks passed: Command-click, Markdown, wrapped URLs, OSC 8, modifier hover, and application mouse capture.")
+            return
+        }
         if CommandLine.arguments.dropFirst().first == "--selection-copy-check" {
             guard TerminalSurface.checkSelectionCopy() else { exit(1) }
-            print("Native Ghostty clipboard checks passed: Unicode, word and line selection, drag release, Shift selection, mouse reporting, explicit copy, and OSC 52 isolation.")
+            print("Native Ghostty clipboard checks passed: Unicode, word and line selection, drag release, Shift selection, mouse reporting, explicit copy, and OSC 52 terminal writes.")
+            return
+        }
+        if CommandLine.arguments.dropFirst().first == "--tmux-copy-check" {
+            guard let executable = CommandLine.arguments.dropFirst(2).first,
+                  TerminalSurface.checkTmuxCopy(executable: executable) else { exit(1) }
+            print("Tmux clipboard check passed: copy-mode selection reaches the host clipboard through OSC 52.")
             return
         }
         if CommandLine.arguments.dropFirst().first == "--files-check" {
@@ -107,6 +118,11 @@ private struct WorkspaceView: View {
     @State private var sidebarWidth: CGFloat = 280
     @State private var titlebarLeading: CGFloat = 80
     @State private var tabBarFrame: CGRect = .zero
+
+    private var tabBarWidth: CGFloat {
+        min(620, max(180, windowWidth - sidebarWidth - 280),
+            CGFloat(workspace.tabs.count) * 195 + 30)
+    }
 
     init() {
         _workspace = StateObject(wrappedValue: CommandLine.arguments.contains("--ui-check")
@@ -267,6 +283,44 @@ private struct WorkspaceView: View {
             }
             return true
         }
+        func tabsStayStill(switchTabs: Bool = true) async -> Bool {
+            try? await Task.sleep(for: .milliseconds(300))
+            let ids = workspace.tabs.map(\.id)
+            func frames() -> [CGRect] {
+                ids.compactMap { id in
+                    guard let view = tabContext(id) else { return nil }
+                    return view.convert(view.bounds, to: nil)
+                }
+            }
+            let initial = frames()
+            guard initial.count == ids.count else { return false }
+            for step in 0..<40 {
+                if switchTabs && step.isMultiple(of: 10) { workspace.selectTab(ids[(step / 10) % ids.count]) }
+                else { workspace.objectWillChange.send() }
+                try? await Task.sleep(for: .milliseconds(30))
+                let current = frames()
+                guard current.count == initial.count,
+                      zip(initial, current).allSatisfy({
+                          abs($0.minX - $1.minX) <= 1 && abs($0.width - $1.width) <= 1
+                      }) else {
+                    FileHandle.standardError.write(Data(
+                        "Visible tabs moved during selection or refresh: \(initial) -> \(current); sidebar \(sidebarWidth), tabs \(tabBarFrame), window \(windowWidth).\n".utf8))
+                    return false
+                }
+            }
+            return true
+        }
+        func activeTabVisible() -> Bool {
+            guard let id = workspace.activeTab, let view = tabContext(id) else { return false }
+            let frame = view.convert(view.bounds, to: nil)
+            let visible = frame.minX >= tabBarFrame.minX - 1
+                && frame.maxX <= tabBarFrame.maxX - 28
+            if !visible {
+                FileHandle.standardError.write(Data(
+                    "The selected tab is clipped: \(frame), strip \(tabBarFrame).\n".utf8))
+            }
+            return visible
+        }
         func useTabMenu(_ id: UUID, action: String, control: Bool = false,
                         completed: () -> Bool) async -> Bool {
             // SwiftUI moves hosted tab controls after selection/insertion.
@@ -396,6 +450,18 @@ private struct WorkspaceView: View {
               capture((output as NSString).deletingPathExtension + "-terminal-tab.png") else { exit(1) }
         workspace.openTerminal(title: "Studio", arguments: ["attach", "$0"])
         let tmuxTab = workspace.selectedTab!
+        guard await tabsStayStill() else { exit(1) }
+        guard let stabilityContent = window.contentView,
+              let stabilitySplit = sidebarSplit(in: stabilityContent) else { exit(1) }
+        for width in [1280.0, 1120, 940] {
+            window.setContentSize(NSSize(width: width, height: 740))
+            for sidebar in [280.0, 350] {
+                stabilitySplit.setPosition(sidebar, ofDividerAt: 0)
+                guard await tabsStayStill(switchTabs: false) else { exit(1) }
+            }
+        }
+        window.setContentSize(NSSize(width: 1280, height: 740))
+        stabilitySplit.setPosition(280, ofDividerAt: 0)
         workspace.selectTab(workspace.tabs[0].id)
         try? await Task.sleep(for: .milliseconds(300))
         guard await duplicateUsingMenu(tmuxTab.id) else { exit(1) }
@@ -431,30 +497,35 @@ private struct WorkspaceView: View {
             workspace.openTerminal(title: title)
         }
         try? await Task.sleep(for: .milliseconds(600))
-        guard tabsAlignWithWorkspace(),
+        guard tabsAlignWithWorkspace(), activeTabVisible(),
+              await tabsStayStill(switchTabs: false),
               capture((output as NSString).deletingPathExtension + "-terminal-tabs.png") else { exit(1) }
         guard let content = window.contentView, let split = sidebarSplit(in: content) else { exit(1) }
         split.setPosition(350, ofDividerAt: 0)
         try? await Task.sleep(for: .milliseconds(500))
-        guard sidebarWidth >= 348, tabsAlignWithWorkspace(),
+        guard sidebarWidth >= 348, tabsAlignWithWorkspace(), activeTabVisible(),
+              await tabsStayStill(switchTabs: false),
               capture((output as NSString).deletingPathExtension + "-terminal-tabs-sidebar-wide.png") else { exit(1) }
         window.setContentSize(NSSize(width: 940, height: 640))
         try? await Task.sleep(for: .milliseconds(500))
-        guard tabsAlignWithWorkspace(),
+        guard tabsAlignWithWorkspace(), activeTabVisible(),
+              await tabsStayStill(switchTabs: false),
               capture((output as NSString).deletingPathExtension + "-terminal-tabs-compact.png") else { exit(1) }
         split.setPosition(350, ofDividerAt: 0)
         try? await Task.sleep(for: .milliseconds(500))
-        guard sidebarWidth >= 348, tabsAlignWithWorkspace(),
+        guard sidebarWidth >= 348, tabsAlignWithWorkspace(), activeTabVisible(),
+              await tabsStayStill(switchTabs: false),
               capture((output as NSString).deletingPathExtension + "-terminal-tabs-compact-sidebar-wide.png") else { exit(1) }
         workspace.selectTab(workspace.tabs[0].id)
         try? await Task.sleep(for: .milliseconds(400))
-        guard workspace.selectedTab?.title == "Game workspace",
+        guard workspace.selectedTab?.title == "Game workspace", activeTabVisible(),
+              await tabsStayStill(switchTabs: false),
               capture((output as NSString).deletingPathExtension + "-terminal-tabs-first.png") else { exit(1) }
         while let tab = workspace.tabs.first { workspace.closeTab(tab.id) }
         try? await Task.sleep(for: .milliseconds(400))
         guard workspace.tabs.isEmpty,
               capture((output as NSString).deletingPathExtension + "-terminal-tabs-closed.png") else { exit(1) }
-        try? Data("Host, tmux, Files, titlebar alignment, native Duplicate/Reconnect menus, right-click/Control-click, tab selection/close and terminal/tmux icons UI checks passed.\n".utf8)
+        try? Data("Host, tmux, Files, titlebar alignment, idle/refresh tab stability, selected-tab visibility, native Duplicate/Reconnect menus, right-click/Control-click, tab selection/close and terminal/tmux icons UI checks passed.\n".utf8)
             .write(to: URL(fileURLWithPath: output + ".passed"))
         exit(0)
     }
@@ -503,11 +574,12 @@ private struct WorkspaceView: View {
                 .frame(width: max(90, sidebarWidth - titlebarLeading), alignment: .leading)
                 if !workspace.tabs.isEmpty {
                     tabBar
-                        .frame(width: min(620, max(180, windowWidth - sidebarWidth - 280),
-                                          CGFloat(workspace.tabs.count) * 195 + 30), height: 28)
+                        .frame(width: tabBarWidth, height: 28)
                         .clipped()
                         .background(WindowFrameReader(sidebarWidth: sidebarWidth, windowWidth: windowWidth) {
-                            tabBarFrame = $0
+                            // Measurements are diagnostic only; feeding them
+                            // back into scrolling can cause repeated offsets.
+                            if CommandLine.arguments.contains("--ui-check") { tabBarFrame = $0 }
                         })
                 }
             }
@@ -900,11 +972,15 @@ private struct WorkspaceView: View {
                         }
                     }.padding(.horizontal, 1)
                 }
+                .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
                 .frame(height: 28).clipped()
-                .task(id: TabScrollPosition(tab: workspace.activeTab, width: tabBarFrame.width, count: workspace.tabs.count)) {
+                .task(id: TabScrollPosition(tab: workspace.activeTab, width: tabBarWidth, count: workspace.tabs.count)) {
                     await Task.yield()
-                    guard !Task.isCancelled, let id = workspace.activeTab else { return }
-                    scroll.scrollTo(id, anchor: .trailing)
+                    guard !Task.isCancelled, let id = workspace.activeTab,
+                          CGFloat(workspace.tabs.count) * 195 - 3 > tabBarWidth - 29 else { return }
+                    // With no anchor, SwiftUI moves only enough to reveal a
+                    // clipped tab, leaving already visible tabs in place.
+                    scroll.scrollTo(id)
                 }
             }
             Button { workspace.openTerminal() } label: { Image(systemName: "plus").frame(width: 24, height: 28) }
@@ -1146,6 +1222,15 @@ private struct TerminalTabItem: NSViewRepresentable {
         private let closeButton = TabButton()
         private let countLabel = CountLabel(labelWithString: "")
         private var contextMonitor: Any?
+        private var presentation: Presentation?
+
+        private struct Presentation: Equatable {
+            let title: String
+            let kind: TerminalTabKind
+            let connection: String
+            let paneCount: Int
+            let selected: Bool
+        }
 
         override var isFlipped: Bool { true }
         override var mouseDownCanMoveWindow: Bool { false }
@@ -1210,6 +1295,11 @@ private struct TerminalTabItem: NSViewRepresentable {
         }
 
         func update(tab: TerminalTab, selected: Bool) {
+            let next = Presentation(title: tab.title, kind: tab.kind,
+                                    connection: tab.profile.connectionSummary,
+                                    paneCount: tab.panes.count, selected: selected)
+            guard next != presentation else { return }
+            presentation = next
             selectButton.attributedTitle = NSAttributedString(string: tab.title, attributes: [
                 .font: NSFont.systemFont(ofSize: 12), .foregroundColor: NSColor.labelColor
             ])

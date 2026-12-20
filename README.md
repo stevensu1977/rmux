@@ -84,6 +84,18 @@ Replace the placeholder with your local identity name or fingerprint and pass it
 
 Developer ID signing and Apple notarization are separate steps. This build command does not submit for notarization. GitHub Actions continues to produce ad hoc development builds unless a signing identity is configured.
 
+### Publish a GitHub release
+
+Add release notes under **Unreleased** in `CHANGELOG.md` and commit your source changes, then run:
+
+```sh
+bash macos/release.sh 0.1.2 --publish
+```
+
+The script updates the app and CLI versions, moves the changelog into the new release, builds in an isolated directory, signs with a local Developer ID Application identity, notarizes using the `RMux` Keychain profile, and verifies the extracted ZIP. With `--publish`, it commits release metadata, pushes the current branch and version tag to `origin`, and uploads `RMux.zip` and `SHA256SUMS` with the changelog as release notes. GitHub CLI must be authenticated.
+
+Omit `--publish` to prepare and inspect the package locally without committing or publishing. Commit the resulting version/changelog changes before rerunning with `--publish`. Set `RMUX_NOTARY_PROFILE` to use another Keychain profile, or `RMUX_SIGN_IDENTITY` if multiple signing identities are installed. Keep those values in your local environment.
+
 ### Using the workspace
 
 #### Hosts and connections
@@ -123,7 +135,11 @@ Use the toolbar to split horizontally or vertically, up to four terminals per ta
 
 When a terminal command exits, its output remains visible for diagnosing connection errors. Press any key or use `⌘W` to close that pane.
 
-Text selection and copying use Ghostty's native behavior: drag to select text, double-click to select a word, or triple-click to select a line. Releasing the mouse copies the selection to the macOS clipboard automatically. `⌘C` also copies the current selection, and `⌘V` pastes. In applications that capture the mouse, such as tmux or Vim, hold `⇧` while selecting to use terminal selection. Remote OSC 52 clipboard access is disabled.
+Text selection and copying use Ghostty's native behavior: drag to select text, double-click to select a word, or triple-click to select a line. Releasing the mouse copies the selection to the macOS clipboard automatically. `⌘C` also copies the current selection, and `⌘V` pastes. In applications that capture the mouse, such as tmux or Vim, hold `⇧` while selecting to use terminal selection.
+
+tmux's **Copy / Copy and send to terminal** can write its selection to the macOS clipboard through OSC 52. Terminal applications can write text to the clipboard; clipboard read requests are denied. tmux must be configured to send clipboard copies to the outer terminal (`set-clipboard` set to `on` or `external`, with the `Ms` terminal capability available).
+
+Hold `⌘` and click an HTTP or HTTPS link to open it in your system default browser. Links show a hand cursor and destination tooltip while Command is held. This works with plain URLs, Markdown URLs, wrapped URLs, and OSC 8 hyperlinks, including in tmux and other applications that capture the mouse.
 
 #### Files
 
@@ -262,6 +278,7 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 bash macos/test.sh  # GUI host, tmux collapse, icons, split, Files, and forwarding state checks.
 macos/.build/RMux.app/Contents/MacOS/RMuxApp --selection-copy-check  # Native clipboard checks; build the app first.
+macos/.build/RMux.app/Contents/MacOS/RMuxApp --link-open-check       # Native link checks; no browser is launched.
 ```
 
 Future work includes structured events and notifications for agents launched by RMux.

@@ -41,6 +41,7 @@ jobs:
           "$app/Contents/MacOS/rmux" --version
           "$app/Contents/MacOS/RMuxApp" --renderer-check
           "$app/Contents/MacOS/RMuxApp" --selection-copy-check
+          "$app/Contents/MacOS/RMuxApp" --link-open-check
       - uses: actions/upload-artifact@v4
         with:
           name: RMux-macOS-${{ runner.arch }}

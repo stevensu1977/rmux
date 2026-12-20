@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### Added
+
+- Command-click terminal web links to open the system default browser, including wrapped URLs and OSC 8 hyperlinks in mouse-capturing TUIs.
+- A local macOS release script for version updates, Developer ID signing, Apple notarization, checksums, and publishing GitHub release notes from this changelog.
+
+### Fixed
+
+- Keep visible terminal tabs stationary during interface refreshes; reveal clipped tabs without forcing them to the right edge.
+- tmux's **Copy / Copy and send to terminal** now reaches the macOS clipboard through OSC 52, including Unicode and multiline selections.
+
+### Security
+
+- Terminal applications may write text to the clipboard through OSC 52. Clipboard read requests remain denied.
+
 ## [0.1.1] - 2026-12-19
 
 ### Added

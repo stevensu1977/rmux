@@ -3,7 +3,7 @@ set -euo pipefail
 
 macos_dir=$(cd "$(dirname "$0")" && pwd)
 repo_dir=$(dirname "$macos_dir")
-build_dir="$macos_dir/.build"
+build_dir=${RMUX_BUILD_DIR:-"$macos_dir/.build"}
 ghostty_version=v1.3.1
 ghostty_commit=332b2aefc6e72d363aa93ab6ecfc86eeeeb5ed28
 arch=$(uname -m)
